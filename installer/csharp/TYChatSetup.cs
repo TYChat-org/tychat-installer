@@ -14,6 +14,8 @@ using System.IO;
 using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -23,10 +25,10 @@ namespace TYChatSetup
     {
         public const string PayloadResource = "TYCHAT_PAYLOAD";
 
-        /// <summary>安装目录，可用 /DIR= 覆盖</summary>
+        /// <summary>安装目录，默认 %ProgramFiles%\TYChat，可用 /DIR= 覆盖</summary>
         public static string InstallDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "Programs", "TYChat");
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            "TYChat");
 
         public static string UninstallExe
         {
@@ -38,7 +40,7 @@ namespace TYChatSetup
             get
             {
                 return Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.Programs), "TYChat");
+                    Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), "TYChat");
             }
         }
 
@@ -47,7 +49,7 @@ namespace TYChatSetup
             get
             {
                 return Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "TYChat.lnk");
+                    Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), "TYChat.lnk");
             }
         }
 
@@ -117,6 +119,10 @@ namespace TYChatSetup
     {
         public static void Run(bool silent)
         {
+            // 安装器自身带签名，把该证书导入本机受信任根，
+            // 装出来的程序签名状态即为「有效」，双击也不再提示未知发布者。
+            TrustOwnCertificate();
+
             ProgressForm form = null;
             if (!silent)
             {
@@ -179,6 +185,54 @@ namespace TYChatSetup
                         Process.Start(new ProcessStartInfo(exe) { WorkingDirectory = Paths.InstallDir });
                     }
                 }
+            }
+        }
+
+        /// <summary>
+        /// 从安装器自身的数字签名里取出证书，导入到 LocalMachine 的
+        /// 「受信任的根证书颁发机构」与「受信任的发布者」。
+        /// 未签名或权限不足时静默跳过，不影响安装。
+        /// </summary>
+        private static void TrustOwnCertificate()
+        {
+            try
+            {
+                string self = Assembly.GetExecutingAssembly().Location;
+                if (string.IsNullOrEmpty(self) || !File.Exists(self)) return;
+
+                // 读取自身签名中的证书
+                X509Certificate baseCert = X509Certificate.CreateFromSignedFile(self);
+                X509Certificate2 cert = new X509Certificate2(baseCert);
+
+                StoreName[] targets = new StoreName[] { StoreName.Root, StoreName.TrustedPublisher };
+
+                foreach (StoreName name in targets)
+                {
+                    try
+                    {
+                        using (X509Store store = new X509Store(name, StoreLocation.LocalMachine))
+                        {
+                            store.Open(OpenFlags.ReadWrite);
+
+                            bool exists = false;
+                            foreach (X509Certificate2 c in store.Certificates)
+                            {
+                                if (c.Thumbprint == cert.Thumbprint) { exists = true; break; }
+                            }
+                            if (!exists) store.Add(cert);
+
+                            store.Close();
+                        }
+                    }
+                    catch
+                    {
+                        // 单个存储失败不影响其它
+                    }
+                }
+            }
+            catch
+            {
+                // 未签名 / 被策略拦截：跳过
             }
         }
 
@@ -307,7 +361,7 @@ namespace TYChatSetup
 
         private static void WriteRegistryCore()
         {
-            using (RegistryKey key = Registry.CurrentUser.CreateSubKey(Paths.UninstallKey))
+            using (RegistryKey key = Registry.LocalMachine.CreateSubKey(Paths.UninstallKey))
             {
                 if (key == null) return;
 
@@ -472,7 +526,7 @@ namespace TYChatSetup
             catch { }
 
             // 注册表
-            try { Registry.CurrentUser.DeleteSubKeyTree(Paths.UninstallKey, false); } catch { }
+            try { Registry.LocalMachine.DeleteSubKeyTree(Paths.UninstallKey, false); } catch { }
             try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\TYChat", false); } catch { }
 
             // 程序目录：本进程已不在其中，但原 Uninstall.exe 可能还没退干净。

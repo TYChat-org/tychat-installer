@@ -67,6 +67,14 @@ namespace TYChatSetup
 
             bool silent = false;
             bool uninstall = false;
+
+            // 独立的 Uninstall.exe 默认就是卸载模式
+            string selfName = Path.GetFileNameWithoutExtension(Assembly.GetExecutingAssembly().Location);
+            if (selfName != null && selfName.StartsWith("Uninstall", StringComparison.OrdinalIgnoreCase))
+            {
+                uninstall = true;
+            }
+
             foreach (string a in args)
             {
                 if (a.Equals("/S", StringComparison.OrdinalIgnoreCase)) silent = true;
@@ -395,6 +403,10 @@ namespace TYChatSetup
 
         private static void SaveUninstaller()
         {
+            // 安装包内已自带独立的 Uninstall.exe（红色卸载图标）。
+            // 万一缺失，再退回复制安装器自身，保证卸载入口始终存在。
+            if (File.Exists(Paths.UninstallExe)) return;
+
             string self = Assembly.GetExecutingAssembly().Location;
             try
             {
@@ -402,7 +414,7 @@ namespace TYChatSetup
             }
             catch
             {
-                // 若自身在只读位置，忽略；卸载仍可从安装目录的副本执行
+                // 复制失败不影响安装
             }
         }
 

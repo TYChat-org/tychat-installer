@@ -242,8 +242,13 @@ namespace TYChatSetup
                 CreateLnk(Path.Combine(Paths.StartMenuDir, "TYChat.lnk"),
                           Path.Combine(Paths.InstallDir, "tychat.exe"), "TYChat 客户端");
 
-                CreateLnk(Path.Combine(Paths.StartMenuDir, "启动服务端.lnk"),
-                          Path.Combine(Paths.InstallDir, "TYChat-backend.exe"), "TYChat 服务端");
+                // 精简版没有 backend.exe，就不创建这个快捷方式
+                string backendExe = Path.Combine(Paths.InstallDir, "TYChat-backend.exe");
+                if (File.Exists(backendExe))
+                {
+                    CreateLnk(Path.Combine(Paths.StartMenuDir, "启动服务端.lnk"),
+                              backendExe, "TYChat 服务端");
+                }
 
                 CreateLnk(Path.Combine(Paths.StartMenuDir, "卸载 TYChat.lnk"),
                           Paths.UninstallExe, "卸载 TYChat", "/uninstall");

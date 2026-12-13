@@ -48,7 +48,7 @@ Section "TYChat 主程序（必需）" SecMain
     ; 开始菜单
     CreateDirectory "$SMPROGRAMS\TYChat"
     CreateShortCut "$SMPROGRAMS\TYChat\TYChat.lnk" "$INSTDIR\tychat.exe"
-    CreateShortCut "$SMPROGRAMS\TYChat\启动服务端.lnk" "$INSTDIR\start-hub.cmd"
+    CreateShortCut "$SMPROGRAMS\TYChat\启动服务端.lnk" "$INSTDIR\TYChat-backend.exe"
     CreateShortCut "$SMPROGRAMS\TYChat\卸载 TYChat.lnk" "$INSTDIR\Uninstall.exe"
 
     ; 桌面

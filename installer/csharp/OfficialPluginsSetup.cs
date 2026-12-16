@@ -68,6 +68,7 @@ namespace TYChatOfficialPlugins
         public string Id = "";
         public string Name = "";
         public string Version = "";
+        public string Kind = "client"; // client = plugin.json；server = server-plugin.json
         public int FileCount;
         public long PayloadSize;
     }
@@ -77,6 +78,7 @@ namespace TYChatOfficialPlugins
         private const int HeaderSize = 384;
         private const int OffFormatVersion = 8;
         private const int OffHeaderSize = 12;
+        private const int OffFlags = 16;
         private const int OffArchiveSize = 20;
         private const int OffPayloadOffset = 24;
         private const int OffPayloadSize = 28;
@@ -245,23 +247,28 @@ namespace TYChatOfficialPlugins
                 }
             }
 
+            uint flags = U32(pkg, OffFlags);
+            bool isServer = (flags & 1) != 0;
+            string manifestName = isServer ? "server-plugin.json" : "plugin.json";
+
             byte[] manifest = null;
             foreach (PackageEntry e in entries)
             {
-                if (e.Path == "plugin.json") { manifest = e.Data; break; }
+                if (e.Path == manifestName) { manifest = e.Data; break; }
             }
-            if (manifest == null) throw new Exception("包内缺少 plugin.json");
+            if (manifest == null) throw new Exception("包内缺少 " + manifestName);
 
             byte[] manifestSha = new byte[32];
             Array.Copy(pkg, OffManifestSha, manifestSha, 0, 32);
             if (!SameBytes(Sha256(manifest), 0, manifestSha, 0, 32))
-                throw new Exception("plugin.json 的 SHA-256 与头部不一致");
+                throw new Exception(manifestName + " 的 SHA-256 与头部不一致");
 
             string id = FixedString(pkg, OffPluginId, 64);
             string innerId = ExtractJsonString(Encoding.UTF8.GetString(manifest), "id");
             if (innerId != id)
-                throw new Exception("plugin.json 的 id（" + innerId + "）与头部（" + id + "）不一致");
+                throw new Exception(manifestName + " 的 id（" + innerId + "）与头部（" + id + "）不一致");
 
+            info.Kind = isServer ? "server" : "client";
             info.Id = id;
             info.Name = FixedString(pkg, OffPluginName, 64);
             info.Version = FixedString(pkg, OffPluginVersion, 32);
@@ -269,7 +276,7 @@ namespace TYChatOfficialPlugins
             info.PayloadSize = (long)payloadSize64;
         }
 
-        private static string ExtractJsonString(string json, string key)
+        internal static string ExtractJsonString(string json, string key)
         {
             // 只用于读 manifest 里的 "id"，够用即可
             string needle = "\"" + key + "\"";
@@ -453,6 +460,103 @@ namespace TYChatOfficialPlugins
     }
 
     // =======================================================================
+    // 第三方插件库：导入到 %APPDATA%\TYChat\PluginLibrary\<id>\
+    // =======================================================================
+
+    internal sealed class LibPlugin
+    {
+        public string Id = "";
+        public string Name = "";
+        public string Version = "";
+        public string Kind = "client"; // client / server
+        public string Dir = "";
+    }
+
+    internal static class PluginLibrary
+    {
+        public static string RootDir()
+        {
+            // 管理器自己的插件库目录：<exe 所在目录>\PluginLibrary（导入到“它自己的目录”）
+            string exeDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+            return Path.Combine(exeDir, "PluginLibrary");
+        }
+
+        public static List<LibPlugin> List()
+        {
+            List<LibPlugin> outList = new List<LibPlugin>();
+            string root = RootDir();
+            if (!Directory.Exists(root)) return outList;
+
+            foreach (string dir in Directory.GetDirectories(root))
+            {
+                string dirName = Path.GetFileName(dir);
+                if (dirName.StartsWith(".")) continue;
+
+                string clientManifest = Path.Combine(dir, "plugin.json");
+                string serverManifest = Path.Combine(dir, "server-plugin.json");
+                bool isServer = !File.Exists(clientManifest) && File.Exists(serverManifest);
+                string manifest = File.Exists(clientManifest) ? clientManifest
+                                : (File.Exists(serverManifest) ? serverManifest : null);
+                if (manifest == null) continue;
+
+                string json;
+                try { json = File.ReadAllText(manifest, Encoding.UTF8); } catch { continue; }
+
+                LibPlugin p = new LibPlugin();
+                p.Id = XprPackage.ExtractJsonString(json, "id");
+                if (p.Id.Length == 0) p.Id = dirName;
+                p.Name = XprPackage.ExtractJsonString(json, "name");
+                if (p.Name.Length == 0) p.Name = p.Id;
+                p.Version = XprPackage.ExtractJsonString(json, "version");
+                p.Kind = isServer ? "server" : "client";
+                p.Dir = dir;
+                outList.Add(p);
+            }
+
+            outList.Sort(delegate(LibPlugin a, LibPlugin b)
+            {
+                return string.Compare(a.Id, b.Id, StringComparison.OrdinalIgnoreCase);
+            });
+            return outList;
+        }
+
+        /** 从 .xprplugin 字节导入到插件库自己的目录（<root>\<id>\）。 */
+        public static PackageInfo Import(byte[] pkg, bool overwrite)
+        {
+            return XprPackage.Install(pkg, RootDir(), overwrite);
+        }
+
+        /** 从插件库复制安装到目标插件根目录（ExPlugin 或 ExPlugin\hub\ServerExPlugin）。 */
+        public static void InstallFromLibrary(string id, string targetPluginBase, string libraryRoot)
+        {
+            string src = Path.Combine(libraryRoot, id);
+            if (!Directory.Exists(src)) throw new Exception("插件库里没有 " + id);
+            string dst = Path.Combine(targetPluginBase, id);
+            if (Directory.Exists(dst)) Directory.Delete(dst, true);
+            CopyDir(src, dst);
+        }
+
+        public static void CopyDir(string from, string to)
+        {
+            Directory.CreateDirectory(to);
+            foreach (string file in Directory.GetFiles(from))
+            {
+                File.Copy(file, Path.Combine(to, Path.GetFileName(file)), true);
+            }
+            foreach (string dir in Directory.GetDirectories(from))
+            {
+                CopyDir(dir, Path.Combine(to, Path.GetFileName(dir)));
+            }
+        }
+
+        public static void Remove(string id)
+        {
+            string dir = Path.Combine(RootDir(), id);
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+
+    // =======================================================================
     // 界面
     // =======================================================================
 
@@ -466,6 +570,11 @@ namespace TYChatOfficialPlugins
         private Button m_searchBtn;
         private Button m_browseBtn;
         private Button m_exitBtn;
+        private ListView m_libList;
+        private Button m_importPkgBtn;
+        private Button m_toClientBtn;
+        private Button m_toServerBtn;
+        private Button m_removeLibBtn;
         private readonly Dictionary<string, PackageInfo> m_pkgInfo = new Dictionary<string, PackageInfo>();
         private readonly Dictionary<string, byte[]> m_pkgBytes = new Dictionary<string, byte[]>();
 
@@ -473,7 +582,7 @@ namespace TYChatOfficialPlugins
         {
             Text = "TYChat 官方插件安装管理器";
             Font = SystemFonts.MessageBoxFont;
-            ClientSize = new Size(760, 470);
+            ClientSize = new Size(760, 560);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -513,7 +622,7 @@ namespace TYChatOfficialPlugins
             m_dirStatus.ForeColor = Color.Gray;
             Controls.Add(m_dirStatus);
 
-            // ---- 插件列表 ----
+            // ---- 官方插件列表 ----
             Label listLabel = new Label();
             listLabel.Text = "内置的官方插件：";
             listLabel.Location = new Point(16, 78);
@@ -522,7 +631,7 @@ namespace TYChatOfficialPlugins
 
             m_list = new ListView();
             m_list.Location = new Point(16, 98);
-            m_list.Size = new Size(726, 250);
+            m_list.Size = new Size(726, 200);
             m_list.View = View.Details;
             m_list.CheckBoxes = true;
             m_list.FullRowSelect = true;
@@ -534,27 +643,77 @@ namespace TYChatOfficialPlugins
             m_list.Columns.Add("说明", 340);
             Controls.Add(m_list);
 
-            // ---- 底部 ----
             m_importBtn = new Button();
             m_importBtn.Text = "导入选中插件";
-            m_importBtn.Location = new Point(16, 362);
+            m_importBtn.Location = new Point(16, 306);
             m_importBtn.Width = 130;
             m_importBtn.Click += OnImport;
             Controls.Add(m_importBtn);
 
-            m_exitBtn = new Button();
-            m_exitBtn.Text = "退出";
-            m_exitBtn.Location = new Point(658, 362);
-            m_exitBtn.Width = 84;
-            m_exitBtn.Click += delegate { Close(); };
-            Controls.Add(m_exitBtn);
-
             m_hint = new Label();
-            m_hint.Location = new Point(160, 368);
+            m_hint.Location = new Point(160, 311);
             m_hint.AutoSize = true;
             m_hint.ForeColor = Color.DimGray;
             m_hint.Text = "找到安装目录后，勾选要导入的插件。";
             Controls.Add(m_hint);
+
+            // ---- 第三方插件（导入到插件库，再安装到客户端/服务端）----
+            Label libLabel = new Label();
+            libLabel.Text = "第三方插件（从 .xprplugin 导入到插件库，再安装到目标客户端 / 服务端）：";
+            libLabel.Location = new Point(16, 342);
+            libLabel.AutoSize = true;
+            Controls.Add(libLabel);
+
+            m_libList = new ListView();
+            m_libList.Location = new Point(16, 362);
+            m_libList.Size = new Size(726, 120);
+            m_libList.View = View.Details;
+            m_libList.FullRowSelect = true;
+            m_libList.MultiSelect = false;
+            m_libList.GridLines = false;
+            m_libList.HeaderStyle = ColumnHeaderStyle.Nonclickable;
+            m_libList.Columns.Add("插件", 200);
+            m_libList.Columns.Add("版本", 90);
+            m_libList.Columns.Add("类型", 80);
+            m_libList.Columns.Add("插件 ID", 220);
+            m_libList.Columns.Add("插件库目录", 120);
+            m_libList.SelectedIndexChanged += delegate { UpdateLibButtons(); };
+            Controls.Add(m_libList);
+
+            m_importPkgBtn = new Button();
+            m_importPkgBtn.Text = "导入 .xprplugin…";
+            m_importPkgBtn.Location = new Point(16, 490);
+            m_importPkgBtn.Width = 140;
+            m_importPkgBtn.Click += OnImportThirdParty;
+            Controls.Add(m_importPkgBtn);
+
+            m_toClientBtn = new Button();
+            m_toClientBtn.Text = "安装到客户端";
+            m_toClientBtn.Location = new Point(162, 490);
+            m_toClientBtn.Width = 110;
+            m_toClientBtn.Click += OnInstallToClient;
+            Controls.Add(m_toClientBtn);
+
+            m_toServerBtn = new Button();
+            m_toServerBtn.Text = "安装到服务端";
+            m_toServerBtn.Location = new Point(278, 490);
+            m_toServerBtn.Width = 110;
+            m_toServerBtn.Click += OnInstallToServer;
+            Controls.Add(m_toServerBtn);
+
+            m_removeLibBtn = new Button();
+            m_removeLibBtn.Text = "从库移除";
+            m_removeLibBtn.Location = new Point(394, 490);
+            m_removeLibBtn.Width = 96;
+            m_removeLibBtn.Click += OnRemoveFromLibrary;
+            Controls.Add(m_removeLibBtn);
+
+            m_exitBtn = new Button();
+            m_exitBtn.Text = "退出";
+            m_exitBtn.Location = new Point(658, 490);
+            m_exitBtn.Width = 84;
+            m_exitBtn.Click += delegate { Close(); };
+            Controls.Add(m_exitBtn);
 
             Load += OnLoad;
         }
@@ -569,6 +728,7 @@ namespace TYChatOfficialPlugins
             }
             RefreshDirStatus();
             RefreshList();
+            RefreshLibrary();
         }
 
         private byte[] ReadResource(string name)
@@ -774,6 +934,182 @@ namespace TYChatOfficialPlugins
             }
             m_hint.Text = "已导入 " + ok + " 个插件。";
         }
+
+        // ---- 第三方插件 ----
+
+        private void RefreshLibrary()
+        {
+            m_libList.BeginUpdate();
+            m_libList.Items.Clear();
+            List<LibPlugin> list = PluginLibrary.List();
+            foreach (LibPlugin p in list)
+            {
+                ListViewItem item = new ListViewItem(p.Name);
+                item.SubItems.Add(p.Version.Length > 0 ? p.Version : "—");
+                item.SubItems.Add(p.Kind == "server" ? "服务端" : "客户端");
+                item.SubItems.Add(p.Id);
+                item.SubItems.Add("PluginLibrary\\" + p.Id);
+                item.Tag = p;
+                m_libList.Items.Add(item);
+            }
+            m_libList.EndUpdate();
+            UpdateLibButtons();
+        }
+
+        private LibPlugin CurrentLib()
+        {
+            if (m_libList.SelectedItems.Count == 0) return null;
+            return m_libList.SelectedItems[0].Tag as LibPlugin;
+        }
+
+        private void UpdateLibButtons()
+        {
+            LibPlugin p = CurrentLib();
+            m_toClientBtn.Enabled = p != null && p.Kind != "server";
+            m_toServerBtn.Enabled = p != null && p.Kind == "server";
+            m_removeLibBtn.Enabled = p != null;
+        }
+
+        private void OnImportThirdParty(object sender, EventArgs e)
+        {
+            string file;
+            using (OpenFileDialog dlg = new OpenFileDialog())
+            {
+                dlg.Title = "选择第三方插件包（.xprplugin）";
+                dlg.Filter = "XPR 插件包 (*.xprplugin)|*.xprplugin|所有文件 (*.*)|*.*";
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                file = dlg.FileName;
+            }
+
+            byte[] bytes;
+            try { bytes = File.ReadAllBytes(file); }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "读取文件失败：\r\n" + ex.Message, "导入失败",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            PackageInfo info;
+            try { info = XprPackage.ReadInfo(bytes); }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "不是有效的 .xprplugin：\r\n\r\n" + ex.Message, "导入失败",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            string dest = Path.Combine(PluginLibrary.RootDir(), info.Id);
+            if (Directory.Exists(dest))
+            {
+                DialogResult r = MessageBox.Show(this,
+                    "插件库里已有「" + info.Name + "」（" + info.Id + "）。\r\n\r\n覆盖导入吗？",
+                    "已存在", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (r != DialogResult.Yes) return;
+            }
+
+            try { PluginLibrary.Import(bytes, true); }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "导入失败：\r\n" + ex.Message, "导入失败",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            RefreshLibrary();
+            m_hint.Text = "已导入到插件库：" + info.Id + "（" + (info.Kind == "server" ? "服务端" : "客户端") + "插件）";
+        }
+
+        private void OnInstallToClient(object sender, EventArgs e)
+        {
+            InstallToTarget(false);
+        }
+
+        private void OnInstallToServer(object sender, EventArgs e)
+        {
+            InstallToTarget(true);
+        }
+
+        private void InstallToTarget(bool toServer)
+        {
+            LibPlugin p = CurrentLib();
+            if (p == null)
+            {
+                MessageBox.Show(this, "先在第三方插件列表里选中一个插件。", "未选择",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (toServer && p.Kind != "server")
+            {
+                MessageBox.Show(this, "「" + p.Name + "」是客户端插件，请点「安装到客户端」。", "目标不匹配",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (!toServer && p.Kind == "server")
+            {
+                MessageBox.Show(this, "「" + p.Name + "」是服务端插件，请点「安装到服务端」。", "目标不匹配",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            if (!CheckedDir()) return;
+
+            string dir = CurrentDir();
+            string exDir = Path.Combine(dir, "ExPlugin");
+            string hubDir = Path.Combine(exDir, "hub");
+            string targetBase = toServer ? Path.Combine(hubDir, "ServerExPlugin") : exDir;
+
+            if (toServer && !Directory.Exists(hubDir))
+            {
+                MessageBox.Show(this,
+                    "没有找到 Hub 插件目录：\r\n" + hubDir + "\r\n\r\n请先导入「TYChat 服务端」官方插件。",
+                    "需要先安装服务端", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            string dst = Path.Combine(targetBase, p.Id);
+            if (Directory.Exists(dst))
+            {
+                DialogResult r = MessageBox.Show(this,
+                    "目标目录已有 " + p.Id + "：\r\n" + dst + "\r\n\r\n覆盖安装吗？",
+                    "已存在", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (r != DialogResult.Yes) return;
+            }
+
+            try { PluginLibrary.InstallFromLibrary(p.Id, targetBase, PluginLibrary.RootDir()); }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "安装失败：\r\n" + ex.Message, "安装失败",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            RefreshList();
+            MessageBox.Show(this,
+                "已把「" + p.Name + "」安装到" + (toServer ? "服务端" : "客户端") + "：\r\n" + dst +
+                "\r\n\r\n重启 TYChat 后生效。",
+                "安装完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            m_hint.Text = "已安装 " + p.Id + "（" + (toServer ? "服务端" : "客户端") + "）";
+        }
+
+        private void OnRemoveFromLibrary(object sender, EventArgs e)
+        {
+            LibPlugin p = CurrentLib();
+            if (p == null) return;
+            DialogResult r = MessageBox.Show(this,
+                "从插件库删除「" + p.Name + "」（" + p.Id + "）吗？\r\n\r\n不会影响已经安装到 TYChat 的那份。",
+                "从库移除", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (r != DialogResult.Yes) return;
+
+            try { PluginLibrary.Remove(p.Id); }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "删除失败：\r\n" + ex.Message, "移除失败",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            RefreshLibrary();
+            m_hint.Text = "已从插件库移除 " + p.Id;
+        }
     }
 
     // =======================================================================
@@ -788,6 +1124,9 @@ namespace TYChatOfficialPlugins
             bool silent = false;
             bool uninstall = false;
             string forcedDir = null;
+            string importFile = "";
+            string installId = "";
+            string target = "client";
             foreach (string a in args)
             {
                 if (a.Equals("/S", StringComparison.OrdinalIgnoreCase)) silent = true;
@@ -796,13 +1135,25 @@ namespace TYChatOfficialPlugins
                 {
                     forcedDir = a.Substring(5).Trim('"');
                 }
+                if (a.StartsWith("/import=", StringComparison.OrdinalIgnoreCase) && a.Length > 8)
+                {
+                    importFile = a.Substring(8).Trim('"');
+                }
+                if (a.StartsWith("/install=", StringComparison.OrdinalIgnoreCase) && a.Length > 9)
+                {
+                    installId = a.Substring(9).Trim('"');
+                }
+                if (a.StartsWith("/target=", StringComparison.OrdinalIgnoreCase) && a.Length > 8)
+                {
+                    target = a.Substring(8).Trim('"').ToLowerInvariant();
+                }
             }
 
             try
             {
-                if (silent)
+                if (silent || importFile.Length > 0 || installId.Length > 0)
                 {
-                    RunSilent(forcedDir, uninstall);
+                    RunSilent(forcedDir, uninstall, importFile, installId, target);
                     return;
                 }
 
@@ -813,7 +1164,7 @@ namespace TYChatOfficialPlugins
             catch (Exception ex)
             {
                 LogError(ex);
-                if (!silent)
+                if (!silent && importFile.Length == 0 && installId.Length == 0)
                 {
                     MessageBox.Show("操作失败：\r\n\r\n" + ex.Message, "TYChat 官方插件安装管理器",
                         MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -822,12 +1173,48 @@ namespace TYChatOfficialPlugins
             }
         }
 
-        private static void RunSilent(string forcedDir, bool uninstall)
+        private static void RunSilent(string forcedDir, bool uninstall, string importFile,
+                                      string installId, string target)
         {
-            string dir = AppLocator.IsValidAppDir(forcedDir) ? forcedDir : AppLocator.Locate();
-            if (dir == null) throw new Exception("找不到 TYChat 安装目录（可用 /DIR=<路径> 指定）");
+            if (importFile.Length > 0)
+            {
+                byte[] bytes = File.ReadAllBytes(importFile);
+                XprPackage.Install(bytes, PluginLibrary.RootDir(), true);
+                // 只导入到插件库；要安装到客户端/服务端必须显式给 /install=<id>
+                if (installId.Length == 0) return;
+            }
 
-            string baseDir = Path.Combine(dir, "ExPlugin");
+            if (installId.Length > 0)
+            {
+                string dir = AppLocator.IsValidAppDir(forcedDir) ? forcedDir : AppLocator.Locate();
+                if (dir == null) throw new Exception("找不到 TYChat 安装目录（可用 /DIR=<路径> 指定）");
+
+                string exDir = Path.Combine(dir, "ExPlugin");
+                string hubDir = Path.Combine(exDir, "hub");
+                string libRoot = PluginLibrary.RootDir();
+                string src = Path.Combine(libRoot, installId);
+                if (!Directory.Exists(src)) throw new Exception("插件库里没有 " + installId);
+
+                bool isServer = File.Exists(Path.Combine(src, "server-plugin.json")) &&
+                                !File.Exists(Path.Combine(src, "plugin.json"));
+                bool toServer = target == "server";
+
+                if (toServer && !isServer)
+                    throw new Exception(installId + " 是客户端插件，不能安装到服务端（去掉 /target=server）");
+                if (!toServer && isServer)
+                    throw new Exception(installId + " 是服务端插件，请加 /target=server");
+                if (toServer && !Directory.Exists(hubDir))
+                    throw new Exception("没有找到 Hub 插件目录：" + hubDir + "，请先安装 TYChat 服务端");
+
+                string targetBase = toServer ? Path.Combine(hubDir, "ServerExPlugin") : exDir;
+                PluginLibrary.InstallFromLibrary(installId, targetBase, libRoot);
+                return;
+            }
+
+            string dir2 = AppLocator.IsValidAppDir(forcedDir) ? forcedDir : AppLocator.Locate();
+            if (dir2 == null) throw new Exception("找不到 TYChat 安装目录（可用 /DIR=<路径> 指定）");
+
+            string baseDir = Path.Combine(dir2, "ExPlugin");
             Assembly asm = Assembly.GetExecutingAssembly();
 
             if (uninstall)

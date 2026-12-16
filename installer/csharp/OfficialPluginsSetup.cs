@@ -571,7 +571,68 @@ namespace TYChatOfficialPlugins
         /** 从 .xprplugin 字节导入到插件库自己的目录（<root>\<id>\）。 */
         public static PackageInfo Import(byte[] pkg, bool overwrite)
         {
-            return XprPackage.Install(pkg, RootDir(), overwrite);
+            PackageInfo info = XprPackage.Install(pkg, RootDir(), overwrite);
+            // 同时保留原始 .xprplugin（导出 .zipx 集合时用）
+            try { File.WriteAllBytes(PackagePath(info.Id), pkg); } catch { }
+            return info;
+        }
+
+        /** 插件库中保存的原始包路径：<root>\<id>.xprplugin */
+        public static string PackagePath(string id)
+        {
+            return Path.Combine(RootDir(), id + ".xprplugin");
+        }
+
+        /**
+         * 导入 .zipx 集合：标准 zip，内含若干 .xprplugin。
+         * 逐个校验后导入到插件库（覆盖同名）。返回成功数；失败原因写入 errors。
+         */
+        public static int ImportZipx(string zipPath, List<string> errors)
+        {
+            int ok = 0;
+            using (ZipArchive zip = ZipFile.OpenRead(zipPath))
+            {
+                foreach (ZipArchiveEntry entry in zip.Entries)
+                {
+                    string name = entry.Name;
+                    if (!name.EndsWith(".xprplugin", StringComparison.OrdinalIgnoreCase)) continue;
+                    try
+                    {
+                        byte[] bytes;
+                        using (Stream s = entry.Open())
+                        using (MemoryStream ms = new MemoryStream())
+                        {
+                            s.CopyTo(ms);
+                            bytes = ms.ToArray();
+                        }
+                        Import(bytes, true);
+                        ok++;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (errors != null) errors.Add(name + "：" + ex.Message);
+                    }
+                }
+            }
+            return ok;
+        }
+
+        /** 把插件库里的原始 .xprplugin 打包成 .zipx 集合。返回加入的文件数。 */
+        public static int ExportZipx(string zipPath)
+        {
+            string root = RootDir();
+            if (!Directory.Exists(root)) return 0;
+            if (File.Exists(zipPath)) File.Delete(zipPath);
+            int n = 0;
+            using (ZipArchive zip = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+            {
+                foreach (string file in Directory.GetFiles(root, "*.xprplugin"))
+                {
+                    zip.CreateEntryFromFile(file, Path.GetFileName(file), CompressionLevel.Optimal);
+                    n++;
+                }
+            }
+            return n;
         }
 
         /** 从插件库复制安装到目标插件根目录（ExPlugin 或 ExPlugin\hub\ServerExPlugin）。 */
@@ -601,6 +662,8 @@ namespace TYChatOfficialPlugins
         {
             string dir = Path.Combine(RootDir(), id);
             if (Directory.Exists(dir)) Directory.Delete(dir, true);
+            string pkg = PackagePath(id);
+            if (File.Exists(pkg)) File.Delete(pkg);
         }
     }
 
@@ -620,6 +683,8 @@ namespace TYChatOfficialPlugins
         private Button m_exitBtn;
         private ListView m_libList;
         private Button m_importPkgBtn;
+        private Button m_importZipxBtn;
+        private Button m_exportZipxBtn;
         private Button m_toClientBtn;
         private Button m_toServerBtn;
         private Button m_removeLibBtn;
@@ -630,7 +695,7 @@ namespace TYChatOfficialPlugins
         {
             Text = "TYChat 官方插件安装管理器";
             Font = SystemFonts.MessageBoxFont;
-            ClientSize = new Size(760, 560);
+            ClientSize = new Size(760, 580);
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
@@ -735,26 +800,19 @@ namespace TYChatOfficialPlugins
             m_importPkgBtn.Click += OnImportThirdParty;
             Controls.Add(m_importPkgBtn);
 
-            m_toClientBtn = new Button();
-            m_toClientBtn.Text = "安装到客户端";
-            m_toClientBtn.Location = new Point(162, 490);
-            m_toClientBtn.Width = 110;
-            m_toClientBtn.Click += OnInstallToClient;
-            Controls.Add(m_toClientBtn);
+            m_importZipxBtn = new Button();
+            m_importZipxBtn.Text = "导入 .zipx 集合…";
+            m_importZipxBtn.Location = new Point(162, 490);
+            m_importZipxBtn.Width = 140;
+            m_importZipxBtn.Click += OnImportZipx;
+            Controls.Add(m_importZipxBtn);
 
-            m_toServerBtn = new Button();
-            m_toServerBtn.Text = "安装到服务端";
-            m_toServerBtn.Location = new Point(278, 490);
-            m_toServerBtn.Width = 110;
-            m_toServerBtn.Click += OnInstallToServer;
-            Controls.Add(m_toServerBtn);
-
-            m_removeLibBtn = new Button();
-            m_removeLibBtn.Text = "从库移除";
-            m_removeLibBtn.Location = new Point(394, 490);
-            m_removeLibBtn.Width = 96;
-            m_removeLibBtn.Click += OnRemoveFromLibrary;
-            Controls.Add(m_removeLibBtn);
+            m_exportZipxBtn = new Button();
+            m_exportZipxBtn.Text = "导出 .zipx 集合…";
+            m_exportZipxBtn.Location = new Point(308, 490);
+            m_exportZipxBtn.Width = 140;
+            m_exportZipxBtn.Click += OnExportZipx;
+            Controls.Add(m_exportZipxBtn);
 
             m_exitBtn = new Button();
             m_exitBtn.Text = "退出";
@@ -762,6 +820,27 @@ namespace TYChatOfficialPlugins
             m_exitBtn.Width = 84;
             m_exitBtn.Click += delegate { Close(); };
             Controls.Add(m_exitBtn);
+
+            m_toClientBtn = new Button();
+            m_toClientBtn.Text = "安装到客户端";
+            m_toClientBtn.Location = new Point(16, 526);
+            m_toClientBtn.Width = 110;
+            m_toClientBtn.Click += OnInstallToClient;
+            Controls.Add(m_toClientBtn);
+
+            m_toServerBtn = new Button();
+            m_toServerBtn.Text = "安装到服务端";
+            m_toServerBtn.Location = new Point(132, 526);
+            m_toServerBtn.Width = 110;
+            m_toServerBtn.Click += OnInstallToServer;
+            Controls.Add(m_toServerBtn);
+
+            m_removeLibBtn = new Button();
+            m_removeLibBtn.Text = "从库移除";
+            m_removeLibBtn.Location = new Point(248, 526);
+            m_removeLibBtn.Width = 96;
+            m_removeLibBtn.Click += OnRemoveFromLibrary;
+            Controls.Add(m_removeLibBtn);
 
             Load += OnLoad;
         }
@@ -1158,6 +1237,102 @@ namespace TYChatOfficialPlugins
             RefreshLibrary();
             m_hint.Text = "已从插件库移除 " + p.Id;
         }
+
+        // ---- .zipx 插件集合 ----
+
+        private void OnImportZipx(object sender, EventArgs e)
+        {
+            string file;
+            using (OpenFileDialog dlg = new OpenFileDialog())
+            {
+                dlg.Title = "选择 .zipx 插件集合";
+                dlg.Filter = "TYChat 插件集合 (*.zipx)|*.zipx|所有文件 (*.*)|*.*";
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                file = dlg.FileName;
+            }
+            ImportZipxFile(file, true);
+        }
+
+        private int ImportZipxFile(string file, bool showResult)
+        {
+            int ok = 0;
+            List<string> errors = new List<string>();
+            try
+            {
+                ok = PluginLibrary.ImportZipx(file, errors);
+            }
+            catch (Exception ex)
+            {
+                if (showResult)
+                {
+                    MessageBox.Show(this, "读取集合失败：\r\n" + ex.Message, "导入 .zipx 失败",
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+                return -1;
+            }
+
+            RefreshLibrary();
+
+            if (showResult)
+            {
+                if (errors.Count > 0)
+                {
+                    MessageBox.Show(this,
+                        "已从集合导入 " + ok + " 个插件，失败 " + errors.Count + " 个：\r\n\r\n" +
+                        string.Join("\r\n", errors.ToArray()),
+                        "导入 .zipx", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+                else
+                {
+                    MessageBox.Show(this,
+                        "已从集合导入 " + ok + " 个插件到插件库。\r\n\r\n" +
+                        "在列表里选中后点「安装到客户端」或「安装到服务端」即可。",
+                        "导入 .zipx", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+            }
+            m_hint.Text = "已从 .zipx 集合导入 " + ok + " 个插件到插件库";
+            return ok;
+        }
+
+        private void OnExportZipx(object sender, EventArgs e)
+        {
+            string file;
+            using (SaveFileDialog dlg = new SaveFileDialog())
+            {
+                dlg.Title = "导出 .zipx 插件集合（包含插件库里的全部插件）";
+                dlg.Filter = "TYChat 插件集合 (*.zipx)|*.zipx";
+                dlg.FileName = "MyPlugins.zipx";
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                file = dlg.FileName;
+            }
+            ExportZipxFile(file, true);
+        }
+
+        private int ExportZipxFile(string file, bool showResult)
+        {
+            try
+            {
+                int n = PluginLibrary.ExportZipx(file);
+                if (showResult)
+                {
+                    MessageBox.Show(this,
+                        "已导出 " + n + " 个插件包到：\r\n" + file + "\r\n\r\n" +
+                        "把 .zipx 发给别人，在安装管理器里「导入 .zipx 集合…」即可一键导入。",
+                        "导出 .zipx", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                m_hint.Text = "已导出 .zipx 集合：" + file;
+                return n;
+            }
+            catch (Exception ex)
+            {
+                if (showResult)
+                {
+                    MessageBox.Show(this, "导出失败：\r\n" + ex.Message, "导出 .zipx 失败",
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+                return -1;
+            }
+        }
     }
 
     // =======================================================================
@@ -1175,6 +1350,8 @@ namespace TYChatOfficialPlugins
             string importFile = "";
             string installId = "";
             string target = "client";
+            string zipxFile = "";
+            string exportFile = "";
             foreach (string a in args)
             {
                 if (a.Equals("/S", StringComparison.OrdinalIgnoreCase)) silent = true;
@@ -1195,13 +1372,22 @@ namespace TYChatOfficialPlugins
                 {
                     target = a.Substring(8).Trim('"').ToLowerInvariant();
                 }
+                if (a.StartsWith("/zipx=", StringComparison.OrdinalIgnoreCase) && a.Length > 6)
+                {
+                    zipxFile = a.Substring(6).Trim('"');
+                }
+                if (a.StartsWith("/export=", StringComparison.OrdinalIgnoreCase) && a.Length > 8)
+                {
+                    exportFile = a.Substring(8).Trim('"');
+                }
             }
 
             try
             {
-                if (silent || importFile.Length > 0 || installId.Length > 0)
+                if (silent || importFile.Length > 0 || installId.Length > 0 || zipxFile.Length > 0 ||
+                    exportFile.Length > 0)
                 {
-                    RunSilent(forcedDir, uninstall, importFile, installId, target);
+                    RunSilent(forcedDir, uninstall, importFile, installId, target, zipxFile, exportFile);
                     return;
                 }
 
@@ -1212,7 +1398,8 @@ namespace TYChatOfficialPlugins
             catch (Exception ex)
             {
                 LogError(ex);
-                if (!silent && importFile.Length == 0 && installId.Length == 0)
+                if (!silent && importFile.Length == 0 && installId.Length == 0 && zipxFile.Length == 0 &&
+                    exportFile.Length == 0)
                 {
                     MessageBox.Show("操作失败：\r\n\r\n" + ex.Message, "TYChat 官方插件安装管理器",
                         MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -1222,12 +1409,28 @@ namespace TYChatOfficialPlugins
         }
 
         private static void RunSilent(string forcedDir, bool uninstall, string importFile,
-                                      string installId, string target)
+                                      string installId, string target, string zipxFile, string exportFile)
         {
+            if (zipxFile.Length > 0)
+            {
+                List<string> errs = new List<string>();
+                PluginLibrary.ImportZipx(zipxFile, errs);
+                if (errs.Count > 0)
+                    throw new Exception("导入 .zipx 时部分插件失败：" + string.Join("；", errs.ToArray()));
+                // 只导入到插件库；要安装到客户端/服务端需再给 /install=<id>
+                if (installId.Length == 0) return;
+            }
+
+            if (exportFile.Length > 0)
+            {
+                PluginLibrary.ExportZipx(exportFile);
+                return;
+            }
+
             if (importFile.Length > 0)
             {
                 byte[] bytes = File.ReadAllBytes(importFile);
-                XprPackage.Install(bytes, PluginLibrary.RootDir(), true);
+                PluginLibrary.Import(bytes, true);
                 // 只导入到插件库；要安装到客户端/服务端必须显式给 /install=<id>
                 if (installId.Length == 0) return;
             }

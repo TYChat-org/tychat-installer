@@ -138,6 +138,49 @@ namespace TYChatOfficialPlugins
             return true;
         }
 
+        // ---- payload 解密（AES-256-CBC，密钥内置：混淆级保护，非强安全）----
+
+        private const string KeyPhrase = "TYChat/XPRPLUG/v1/7f3a9c2e5b1d4f80";
+
+        private static byte[] DecryptPayload(byte[] payload)
+        {
+            if (payload.Length < 32) throw new Exception("加密 payload 太短");
+            byte[] iv = new byte[16];
+            Array.Copy(payload, 0, iv, 0, 16);
+            byte[] body = new byte[payload.Length - 16];
+            Array.Copy(payload, 16, body, 0, body.Length);
+
+            try
+            {
+                using (SHA256 sha = SHA256.Create())
+                {
+                    byte[] key = sha.ComputeHash(Encoding.UTF8.GetBytes(KeyPhrase));
+                    using (Aes aes = Aes.Create())
+                    {
+                        aes.KeySize = 256;
+                        aes.Mode = CipherMode.CBC;
+                        aes.Padding = PaddingMode.PKCS7;
+                        aes.Key = key;
+                        aes.IV = iv;
+                        using (ICryptoTransform dec = aes.CreateDecryptor())
+                        using (MemoryStream outMs = new MemoryStream())
+                        {
+                            using (MemoryStream inMs = new MemoryStream(body))
+                            using (CryptoStream cs = new CryptoStream(inMs, dec, CryptoStreamMode.Read))
+                            {
+                                cs.CopyTo(outMs);
+                            }
+                            return outMs.ToArray();
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                throw new Exception("解密失败（插件包已损坏、被篡改或密钥不匹配）：" + ex.Message);
+            }
+        }
+
         // ---- 完整校验 ----
 
         private static void Validate(byte[] pkg, out PackageInfo info, out List<PackageEntry> entries)
@@ -171,11 +214,16 @@ namespace TYChatOfficialPlugins
             if (!SameBytes(Sha256(payload), 0, payloadSha, 0, 32))
                 throw new Exception("payload SHA-256 不匹配（文件已损坏或被篡改）");
 
+            // 加密包（flags bit1）：payload = IV(16) + AES-256-CBC 密文，解出 zlib 流；
+            // 未加密的旧包（bit1=0）直接当 zlib 流处理。
+            bool encrypted = (U32(pkg, OffFlags) & 2) != 0;
+            byte[] zdata = encrypted ? DecryptPayload(payload) : payload;
+
             // zlib：2 字节头 + raw deflate + 4 字节 adler32
             byte[] archive;
             try
             {
-                using (MemoryStream ms = new MemoryStream(payload, 2, payload.Length - 6))
+                using (MemoryStream ms = new MemoryStream(zdata, 2, zdata.Length - 6))
                 using (DeflateStream ds = new DeflateStream(ms, CompressionMode.Decompress))
                 using (MemoryStream outMs = new MemoryStream((int)archiveSize))
                 {

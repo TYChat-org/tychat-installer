@@ -1341,53 +1341,164 @@ namespace TYChatOfficialPlugins
 
     internal static class Program
     {
+        private sealed class CliOptions
+        {
+            public bool Silent;
+            public bool Uninstall;
+            public bool Help;
+            public string Dir = "";
+            public string ImportFile = "";
+            public string InstallId = "";
+            public string Target = "client";
+            public string ZipxFile = "";
+            public string ExportFile = "";
+        }
+
+        private const string HelpText =
+            "TYChat 官方插件安装管理器 —— 参数说明\r\n" +
+            "\r\n" +
+            "不带任何参数时打开图形界面。\r\n" +
+            "\r\n" +
+            "静默参数（可组合；/ 与 -- 前缀等价，大小写不敏感）：\r\n" +
+            "  /S, --silent              不显示窗口、不弹任何提示\r\n" +
+            "  /DIR=<目录>               指定 TYChat 安装目录；不给则自动搜索\r\n" +
+            "  /import=<文件>            导入一个 .xprplugin 到插件库（不自动安装）\r\n" +
+            "  /install=<插件id>         从插件库安装指定插件；配合 /target=\r\n" +
+            "  /target=client|server     安装目标：客户端（默认）或服务端\r\n" +
+            "  /zipx=<文件.zipx>         导入 .zipx 插件集合到插件库（集合内全部插件）\r\n" +
+            "  /export=<文件.zipx>       把插件库导出为 .zipx 插件集合\r\n" +
+            "  /uninstall                删除可卸载的官方插件（保留 ExPluginManager）\r\n" +
+            "  /help, /?, -h, --help     显示本说明\r\n" +
+            "\r\n" +
+            "示例：\r\n" +
+            "  打开图形界面：\r\n" +
+            "    TYChat-OfficialPlugins-Setup.exe\r\n" +
+            "  自动找安装目录并静默导入全部官方插件：\r\n" +
+            "    TYChat-OfficialPlugins-Setup.exe /S\r\n" +
+            "  指定目录导入全部官方插件：\r\n" +
+            "    TYChat-OfficialPlugins-Setup.exe /S /DIR=\"C:\\Program Files\\TYChat\"\r\n" +
+            "  只把一个 .xprplugin 导入到插件库：\r\n" +
+            "    TYChat-OfficialPlugins-Setup.exe /S /import=\"D:\\pkgs\\MyPlugin.xprplugin\"\r\n" +
+            "  从插件库安装到客户端：\r\n" +
+            "    TYChat-OfficialPlugins-Setup.exe /S /install=MyPlugin /target=client /DIR=\"...\"\r\n" +
+            "  从插件库安装到服务端（需先装 Hub）：\r\n" +
+            "    TYChat-OfficialPlugins-Setup.exe /S /install=FileTransferServerTool /target=server /DIR=\"...\"\r\n" +
+            "  导入 .zipx 集合并安装其中一个插件：\r\n" +
+            "    TYChat-OfficialPlugins-Setup.exe /S /zipx=\"D:\\pkgs\\All.zipx\" /install=MyPlugin /target=client /DIR=\"...\"\r\n" +
+            "  把插件库导出为 .zipx：\r\n" +
+            "    TYChat-OfficialPlugins-Setup.exe /S /export=\"D:\\pkgs\\All.zipx\"\r\n" +
+            "  删除可卸载的官方插件：\r\n" +
+            "    TYChat-OfficialPlugins-Setup.exe /S /uninstall /DIR=\"...\"\r\n" +
+            "\r\n" +
+            "说明：\r\n" +
+            "  - 插件库位置：<本程序所在目录>\\PluginLibrary\\\r\n" +
+            "  - 官方插件：hub（服务端）、ExPluginManager（插件管理，随客户端自带）\r\n" +
+            "  - 客户端插件装到 <安装目录>\\ExPlugin\\<id>\\；\r\n" +
+            "    服务端插件装到 <安装目录>\\ExPlugin\\hub\\ServerExPlugin\\<id>\\\r\n" +
+            "  - 失败信息写入本程序目录的 officialplugins-setup-error.log\r\n" +
+            "\r\n" +
+            "退出码：0 = 成功；1 = 失败";
+
+        private static CliOptions ParseArgs(string[] args)
+        {
+            CliOptions o = new CliOptions();
+            foreach (string raw in args)
+            {
+                string a = raw.Trim();
+                if (a.Length == 0) continue;
+
+                string key = a;
+                string val = "";
+                int eq = a.IndexOf('=');
+                if (eq >= 0)
+                {
+                    key = a.Substring(0, eq);
+                    val = a.Substring(eq + 1).Trim('"');
+                }
+
+                string k = key.TrimStart('-', '/').ToLowerInvariant();
+
+                if (k == "s" || k == "silent") { o.Silent = true; continue; }
+                if (k == "uninstall") { o.Uninstall = true; continue; }
+                if (k == "help" || k == "h" || k == "?") { o.Help = true; continue; }
+
+                if (k == "dir")
+                {
+                    if (val.Length == 0) throw new ArgumentException("/DIR= 需要一个目录路径：/DIR=<目录>");
+                    o.Dir = val;
+                    continue;
+                }
+                if (k == "import")
+                {
+                    if (val.Length == 0) throw new ArgumentException("/import= 需要一个 .xprplugin 文件：/import=<文件>");
+                    o.ImportFile = val;
+                    continue;
+                }
+                if (k == "install")
+                {
+                    if (val.Length == 0) throw new ArgumentException("/install= 需要一个插件 id：/install=<插件id>");
+                    o.InstallId = val;
+                    continue;
+                }
+                if (k == "target")
+                {
+                    string t = val.ToLowerInvariant();
+                    if (t != "client" && t != "server")
+                        throw new ArgumentException("/target 只能是 client 或 server，收到：" + val);
+                    o.Target = t;
+                    continue;
+                }
+                if (k == "zipx")
+                {
+                    if (val.Length == 0) throw new ArgumentException("/zipx= 需要一个 .zipx 文件：/zipx=<文件.zipx>");
+                    o.ZipxFile = val;
+                    continue;
+                }
+                if (k == "export")
+                {
+                    if (val.Length == 0) throw new ArgumentException("/export= 需要一个 .zipx 文件：/export=<文件.zipx>");
+                    o.ExportFile = val;
+                    continue;
+                }
+
+                throw new ArgumentException("未知参数：" + raw);
+            }
+            return o;
+        }
+
+        private static void ShowHelp()
+        {
+            MessageBox.Show(HelpText, "TYChat 官方插件安装管理器 - 参数说明",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
         [STAThread]
         private static void Main(string[] args)
         {
-            bool silent = false;
-            bool uninstall = false;
-            string forcedDir = null;
-            string importFile = "";
-            string installId = "";
-            string target = "client";
-            string zipxFile = "";
-            string exportFile = "";
+            bool silentFlag = false;
             foreach (string a in args)
             {
-                if (a.Equals("/S", StringComparison.OrdinalIgnoreCase)) silent = true;
-                if (a.Equals("/uninstall", StringComparison.OrdinalIgnoreCase)) uninstall = true;
-                if (a.StartsWith("/DIR=", StringComparison.OrdinalIgnoreCase) && a.Length > 5)
-                {
-                    forcedDir = a.Substring(5).Trim('"');
-                }
-                if (a.StartsWith("/import=", StringComparison.OrdinalIgnoreCase) && a.Length > 8)
-                {
-                    importFile = a.Substring(8).Trim('"');
-                }
-                if (a.StartsWith("/install=", StringComparison.OrdinalIgnoreCase) && a.Length > 9)
-                {
-                    installId = a.Substring(9).Trim('"');
-                }
-                if (a.StartsWith("/target=", StringComparison.OrdinalIgnoreCase) && a.Length > 8)
-                {
-                    target = a.Substring(8).Trim('"').ToLowerInvariant();
-                }
-                if (a.StartsWith("/zipx=", StringComparison.OrdinalIgnoreCase) && a.Length > 6)
-                {
-                    zipxFile = a.Substring(6).Trim('"');
-                }
-                if (a.StartsWith("/export=", StringComparison.OrdinalIgnoreCase) && a.Length > 8)
-                {
-                    exportFile = a.Substring(8).Trim('"');
-                }
+                string k = a.Trim().TrimStart('-', '/').ToLowerInvariant();
+                if (k == "s" || k == "silent") silentFlag = true;
             }
 
+            bool quiet = silentFlag;
             try
             {
-                if (silent || importFile.Length > 0 || installId.Length > 0 || zipxFile.Length > 0 ||
-                    exportFile.Length > 0)
+                CliOptions o = ParseArgs(args);
+
+                if (o.Help)
                 {
-                    RunSilent(forcedDir, uninstall, importFile, installId, target, zipxFile, exportFile);
+                    ShowHelp();
+                    return;
+                }
+
+                quiet = o.Silent || o.ImportFile.Length > 0 || o.InstallId.Length > 0 ||
+                        o.ZipxFile.Length > 0 || o.ExportFile.Length > 0;
+
+                if (quiet)
+                {
+                    RunSilent(o.Dir, o.Uninstall, o.ImportFile, o.InstallId, o.Target, o.ZipxFile, o.ExportFile);
                     return;
                 }
 
@@ -1398,10 +1509,10 @@ namespace TYChatOfficialPlugins
             catch (Exception ex)
             {
                 LogError(ex);
-                if (!silent && importFile.Length == 0 && installId.Length == 0 && zipxFile.Length == 0 &&
-                    exportFile.Length == 0)
+                if (!quiet)
                 {
-                    MessageBox.Show("操作失败：\r\n\r\n" + ex.Message, "TYChat 官方插件安装管理器",
+                    MessageBox.Show("操作失败：\r\n\r\n" + ex.Message +
+                        "\r\n\r\n运行 /help 可查看全部参数说明。", "TYChat 官方插件安装管理器",
                         MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
                 Environment.Exit(1);

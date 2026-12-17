@@ -8,7 +8,7 @@ TYChat 安装器源码集合：C# 单文件安装器（用 .NET Framework 4 的 
 |---|---|
 | `csharp/TYChatSetup.cs` | 客户端安装器：内嵌 `payload.zip`，解压到目标目录；支持 `/S`、`/DIR=`、`/uninstall` 等 |
 | `csharp/HubSetup.cs` | Hub 插件安装器（把 Hub 安装进客户端 `ExPlugin\hub` 等） |
-| `csharp/OfficialPluginsSetup.cs` | 官方插件安装管理器：内置 / 导入 `.xprplugin`、插件库、导出/导入 `.zipx` 集合、静默 `/import=` `/install=` `/zipx=` `/export=` 等 |
+| `csharp/OfficialPluginsSetup.cs` | 官方插件安装管理器：内置 / 导入 `.xprplugin`、插件库、导出/导入 `.zipx` 集合；静默参数见 `/help`（`/S`、`/DIR=`、`/import=`、`/install=`、`/target=`、`/zipx=`、`/export=`、`/uninstall`） |
 | `tychat.iss` / `tychat.nsi` | 历史 Inno / NSIS 安装脚本（仅参考） |
 | `csharp/*.ico`、`csharp/app.manifest` | 图标与清单资源 |
 
@@ -28,6 +28,26 @@ pwsh -NoProfile -File scripts/build-installer.ps1 -OfficialPlugins   # 单独构
 
 输入产物（由 `scripts/package.ps1` 生成）：`dist/TYChat/`、`dist/TYChat-Hub-Plugin/`，以及
 `tychat-plugin-sdk` 仓的 `xprpack.cjs`（用于内嵌 `.xprplugin`）。
+
+## 官方插件安装管理器的命令行
+
+不带参数时打开图形界面；`/help`（或 `/?`、`-h`、`--help`）会弹出完整的参数说明。
+`/` 与 `--` 前缀等价（如 `/silent` 与 `--silent`），大小写不敏感；未知参数、缺值、
+非法 `/target` 都会报错并以退出码 1 结束。失败信息写入程序目录的 `officialplugins-setup-error.log`。
+
+| 参数 | 说明 |
+|---|---|
+| `/S`、`--silent` | 静默：不显示窗口、不弹提示 |
+| `/DIR=<目录>`、`--dir=` | 指定 TYChat 安装目录（默认自动搜索） |
+| `/import=<文件>` | 导入一个 `.xprplugin` 到插件库（不自动安装） |
+| `/install=<插件id>` | 从插件库安装指定插件，配合 `/target=` |
+| `/target=client\|server` | 安装目标：客户端（默认）或服务端 |
+| `/zipx=<文件.zipx>` | 导入 `.zipx` 插件集合（集合内全部插件） |
+| `/export=<文件.zipx>` | 把插件库导出为 `.zipx` 插件集合 |
+| `/uninstall` | 删除可卸载的官方插件（保留 `ExPluginManager`） |
+| `/help`、`/?`、`-h`、`--help` | 显示参数说明（弹窗） |
+
+退出码：0 = 成功；1 = 失败。
 
 ## License
 

@@ -90,6 +90,13 @@ namespace TYChatOfficialPlugins
         private const int OffFileCount = 264;
         private const int OffHeaderCrc = 268;
 
+        // 输入上限（与 docs/xprplugin-format.md 一致；先检查上限再分配/解压）
+        private const long MaxPayloadBytes = 256L * 1024 * 1024;
+        private const long MaxArchiveBytes = 256L * 1024 * 1024;
+        private const int MaxFileCount = 20000;
+        private const long MaxSingleFileBytes = 128L * 1024 * 1024;
+        private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
+
         private static uint U32(byte[] b, int off)
         {
             return (uint)(b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24));
@@ -127,13 +134,36 @@ namespace TYChatOfficialPlugins
             return crc ^ 0xffffffffu;
         }
 
+        private static readonly HashSet<string> ReservedDevices =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "CON", "PRN", "AUX", "NUL",
+                "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+                "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+            };
+
+        private static bool IsValidPathSegment(string seg)
+        {
+            if (string.IsNullOrEmpty(seg) || seg == "." || seg == "..") return false;
+            if (seg.EndsWith(".") || seg.EndsWith(" ")) return false;
+            foreach (char c in seg)
+            {
+                if (c < 0x20) return false;
+                if (c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*') return false;
+            }
+            int dot = seg.IndexOf('.');
+            string baseName = (dot >= 0 ? seg.Substring(0, dot) : seg).TrimEnd(' ', '.');
+            if (ReservedDevices.Contains(baseName)) return false;
+            return true;
+        }
+
         private static bool IsSafePath(string p)
         {
-            if (string.IsNullOrEmpty(p) || p.Length > 1024) return false;
+            if (string.IsNullOrEmpty(p) || Encoding.UTF8.GetByteCount(p) > 1024) return false;
             if (p.StartsWith("/") || p.Contains("\\") || p.Contains(":")) return false;
             foreach (string seg in p.Split('/'))
             {
-                if (seg.Length == 0 || seg == "." || seg == "..") return false;
+                if (!IsValidPathSegment(seg)) return false;
             }
             return true;
         }
@@ -204,7 +234,14 @@ namespace TYChatOfficialPlugins
 
             uint archiveSize = U32(pkg, OffArchiveSize);
             ulong payloadSize64 = U32(pkg, OffPayloadSize) | ((ulong)U32(pkg, OffPayloadSize + 4) << 32);
+            if (payloadSize64 > (ulong)MaxPayloadBytes)
+                throw new Exception("payloadSize 超过上限（256 MiB）：" + payloadSize64);
             if (payloadSize64 > (ulong)(pkg.Length - HeaderSize)) throw new Exception("payload 越界");
+            if (archiveSize > MaxArchiveBytes)
+                throw new Exception("archiveSize 超过上限（256 MiB）：" + archiveSize);
+            uint fileCountU = U32(pkg, OffFileCount);
+            if (fileCountU > MaxFileCount)
+                throw new Exception("fileCount 超过上限（" + MaxFileCount + "）：" + fileCountU);
             int payloadSize = (int)payloadSize64;
 
             byte[] payloadSha = new byte[32];
@@ -229,7 +266,12 @@ namespace TYChatOfficialPlugins
                 {
                     byte[] buf = new byte[65536];
                     int n;
-                    while ((n = ds.Read(buf, 0, buf.Length)) > 0) outMs.Write(buf, 0, n);
+                    while ((n = ds.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        if (outMs.Length + n > archiveSize)
+                            throw new Exception("解压输出超过声明的 archiveSize");
+                        outMs.Write(buf, 0, n);
+                    }
                     archive = outMs.ToArray();
                 }
             }
@@ -246,13 +288,14 @@ namespace TYChatOfficialPlugins
                 archive[6] != 0 || archive[7] != 0)
                 throw new Exception("归档头非法");
 
-            int count = (int)U32(archive, 8);
-            int fileCount = (int)U32(pkg, OffFileCount);
-            if (count < 0 || count != fileCount)
-                throw new Exception("文件数与头部不一致（头 " + fileCount + "，归档 " + count + "）");
+            uint countU = U32(archive, 8);
+            int fileCount = (int)fileCountU;
+            if (countU != fileCountU)
+                throw new Exception("文件数与头部不一致（头 " + fileCount + "，归档 " + countU + "）");
+            int count = (int)countU;
 
             int pos = 12;
-            HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < count; i++)
             {
                 if (pos + 2 > archive.Length) throw new Exception("归档被截断（条目 " + i + "）");
@@ -261,11 +304,16 @@ namespace TYChatOfficialPlugins
                 if (pathLen <= 0 || pathLen > 1024 || pos + pathLen + 4 > archive.Length)
                     throw new Exception("归档条目 " + i + " 路径非法或越界");
 
-                string rel = Encoding.UTF8.GetString(archive, pos, pathLen);
+                string rel;
+                try { rel = StrictUtf8.GetString(archive, pos, pathLen); }
+                catch { throw new Exception("归档条目 " + i + " 路径不是合法 UTF-8"); }
                 pos += pathLen;
 
-                int size = (int)U32(archive, pos);
+                uint sizeU = U32(archive, pos);
                 pos += 4;
+                if (sizeU > MaxSingleFileBytes)
+                    throw new Exception("归档条目 " + i + " 超过单文件上限（128 MiB）：" + sizeU);
+                int size = (int)sizeU;
                 if (pos + size > archive.Length) throw new Exception("归档条目 " + i + " 数据越界");
 
                 byte[] data = new byte[size];
@@ -273,7 +321,7 @@ namespace TYChatOfficialPlugins
                 pos += size;
 
                 if (!IsSafePath(rel)) throw new Exception("归档包含不安全路径：" + rel);
-                if (!seen.Add(rel)) throw new Exception("归档包含重复路径：" + rel);
+                if (!seen.Add(rel)) throw new Exception("归档包含重复或大小写冲突的路径：" + rel);
 
                 PackageEntry e = new PackageEntry();
                 e.Path = rel;
@@ -347,7 +395,7 @@ namespace TYChatOfficialPlugins
             return info;
         }
 
-        /// <summary>完整校验并安装到 pluginBaseDir/&lt;id&gt;。</summary>
+        /// <summary>完整校验并安装到 pluginBaseDir/&lt;id&gt;；覆盖前备份旧目录到 .backups（保留）。</summary>
         public static PackageInfo Install(byte[] pkg, string pluginBaseDir, bool overwrite)
         {
             PackageInfo info;
@@ -367,15 +415,16 @@ namespace TYChatOfficialPlugins
                 }
 
                 string finalDir = Path.Combine(pluginBaseDir, info.Id);
-                string backup = null;
+                string old = null;
                 if (Directory.Exists(finalDir))
                 {
                     if (!overwrite)
                     {
                         throw new Exception("插件 " + info.Id + " 已存在");
                     }
-                    backup = finalDir + ".old-" + Guid.NewGuid().ToString("N");
-                    Directory.Move(finalDir, backup);
+                    BackupDir(finalDir, pluginBaseDir, info.Id);
+                    old = finalDir + ".old-" + Guid.NewGuid().ToString("N");
+                    Directory.Move(finalDir, old);
                 }
 
                 try
@@ -384,16 +433,52 @@ namespace TYChatOfficialPlugins
                 }
                 catch
                 {
-                    if (backup != null && !Directory.Exists(finalDir)) Directory.Move(backup, finalDir);
+                    if (old != null && !Directory.Exists(finalDir)) Directory.Move(old, finalDir);
                     throw;
                 }
 
-                if (backup != null) TryDeleteDir(backup);
+                if (old != null) TryDeleteDir(old);
                 return info;
             }
             finally
             {
                 TryDeleteDir(staging);
+            }
+        }
+
+        /** 备份目录到 <pluginBaseDir>/.backups/<id>-<时间戳>（同秒冲突接毫秒/数字，不插额外连字符）。 */
+        internal static string BackupDir(string sourceDir, string pluginBaseDir, string id)
+        {
+            string root = Path.Combine(pluginBaseDir, ".backups");
+            Directory.CreateDirectory(root);
+            DateTime now = DateTime.Now;
+            string name = id + "-" + now.ToString("yyyyMMdd-HHmmss");
+            string dest = Path.Combine(root, name);
+            if (Directory.Exists(dest) || File.Exists(dest))
+            {
+                name = id + "-" + now.ToString("yyyyMMdd-HHmmssfff");
+                dest = Path.Combine(root, name);
+                int n = 2;
+                while (Directory.Exists(dest) || File.Exists(dest))
+                {
+                    dest = Path.Combine(root, name + n.ToString());
+                    n++;
+                }
+            }
+            CopyDirRecursive(sourceDir, dest);
+            return dest;
+        }
+
+        private static void CopyDirRecursive(string from, string to)
+        {
+            Directory.CreateDirectory(to);
+            foreach (string file in Directory.GetFiles(from))
+            {
+                File.Copy(file, Path.Combine(to, Path.GetFileName(file)), true);
+            }
+            foreach (string dir in Directory.GetDirectories(from))
+            {
+                CopyDirRecursive(dir, Path.Combine(to, Path.GetFileName(dir)));
             }
         }
 
@@ -635,14 +720,99 @@ namespace TYChatOfficialPlugins
             return n;
         }
 
-        /** 从插件库复制安装到目标插件根目录（ExPlugin 或 ExPlugin\hub\ServerExPlugin）。 */
+        /**
+         * 从插件库复制安装到目标插件根目录（ExPlugin 或 ExPlugin\hub\ServerExPlugin）。
+         * 覆盖前要求宿主未运行（见 EnsureHostStopped）并先备份旧目录到 .backups（保留）；
+         * 失败时回滚旧目录。
+         */
         public static void InstallFromLibrary(string id, string targetPluginBase, string libraryRoot)
         {
             string src = Path.Combine(libraryRoot, id);
             if (!Directory.Exists(src)) throw new Exception("插件库里没有 " + id);
+
             string dst = Path.Combine(targetPluginBase, id);
-            if (Directory.Exists(dst)) Directory.Delete(dst, true);
-            CopyDir(src, dst);
+            bool overwrite = Directory.Exists(dst);
+            if (overwrite) EnsureHostStopped(targetPluginBase);
+
+            Directory.CreateDirectory(targetPluginBase);
+            string staging = Path.Combine(targetPluginBase, ".staging-" + Guid.NewGuid().ToString("N"));
+            string old = null;
+            try
+            {
+                CopyDir(src, staging);
+                if (overwrite)
+                {
+                    XprPackage.BackupDir(dst, targetPluginBase, id);
+                    old = dst + ".old-" + Guid.NewGuid().ToString("N");
+                    Directory.Move(dst, old);
+                }
+                try
+                {
+                    Directory.Move(staging, dst);
+                }
+                catch
+                {
+                    if (old != null && !Directory.Exists(dst)) Directory.Move(old, dst);
+                    throw;
+                }
+                if (old != null) TryDeleteDir(old);
+            }
+            finally
+            {
+                TryDeleteDir(staging);
+            }
+        }
+
+        /** 覆盖安装前确认宿主（TYChat 客户端 / Hub 的 node 进程）未在运行。 */
+        private static void EnsureHostStopped(string targetPluginBase)
+        {
+            string trimmed = targetPluginBase.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string leaf = Path.GetFileName(trimmed);
+            if (!string.Equals(leaf, "ServerExPlugin", StringComparison.OrdinalIgnoreCase))
+            {
+                Process[] clients = Process.GetProcessesByName("tychat");
+                try
+                {
+                    if (clients.Length > 0)
+                        throw new Exception("TYChat 正在运行，请先退出 TYChat（含已启用的插件）后再覆盖安装");
+                }
+                finally
+                {
+                    foreach (Process p in clients) p.Dispose();
+                }
+                return;
+            }
+
+            string hubDir = Path.GetDirectoryName(trimmed);
+            Process[] nodes = Process.GetProcessesByName("node");
+            try
+            {
+                foreach (Process p in nodes)
+                {
+                    bool running = false;
+                    try
+                    {
+                        string exe = p.MainModule.FileName;
+                        running = !string.IsNullOrEmpty(exe) &&
+                                  exe.StartsWith(hubDir + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+                    }
+                    catch
+                    {
+                        running = false; // 读不到其它进程路径（权限等）时忽略
+                    }
+                    if (running)
+                        throw new Exception("TYChat Hub 正在运行（" + hubDir + "），请先停止 Hub 后再覆盖安装");
+                }
+            }
+            finally
+            {
+                foreach (Process p in nodes) p.Dispose();
+            }
+        }
+
+        private static void TryDeleteDir(string dir)
+        {
+            try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { }
         }
 
         public static void CopyDir(string from, string to)
@@ -1393,6 +1563,7 @@ namespace TYChatOfficialPlugins
             "说明：\r\n" +
             "  - 插件库位置：<本程序所在目录>\\PluginLibrary\\\r\n" +
             "  - 官方插件：hub（服务端）、ExPluginManager（插件管理，随客户端自带）\r\n" +
+            "  - 覆盖安装前请先退出 TYChat / 停止 Hub；运行中会拒绝覆盖\r\n" +
             "  - 客户端插件装到 <安装目录>\\ExPlugin\\<id>\\；\r\n" +
             "    服务端插件装到 <安装目录>\\ExPlugin\\hub\\ServerExPlugin\\<id>\\\r\n" +
             "  - 失败信息写入本程序目录的 officialplugins-setup-error.log\r\n" +

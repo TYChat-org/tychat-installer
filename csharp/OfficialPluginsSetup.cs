@@ -492,6 +492,618 @@ namespace TYChatOfficialPlugins
         {
             try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { }
         }
+
+        // ---- 旧式 zip 载荷 → .xprplugin 转换 + 包构建（插件安装器识别用） ----
+
+        internal static bool HasXprMagic(byte[] d)
+        {
+            return d != null && d.Length >= 8 &&
+                   d[0] == 'X' && d[1] == 'P' && d[2] == 'R' && d[3] == 'P' &&
+                   d[4] == 'L' && d[5] == 'U' && d[6] == 'G' && d[7] == 0;
+        }
+
+        internal static bool HasZipMagic(byte[] d)
+        {
+            return d != null && d.Length >= 4 && d[0] == 'P' && d[1] == 'K' && d[2] == 3 && d[3] == 4;
+        }
+
+        private static void PutU32(byte[] b, int off, uint v)
+        {
+            b[off] = (byte)v;
+            b[off + 1] = (byte)(v >> 8);
+            b[off + 2] = (byte)(v >> 16);
+            b[off + 3] = (byte)(v >> 24);
+        }
+
+        private static void WriteFixed(byte[] h, int off, int size, string s)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(s ?? "");
+            int n = Math.Min(bytes.Length, size);
+            Array.Copy(bytes, 0, h, off, n);
+        }
+
+        private static bool IsValidId(string id)
+        {
+            if (string.IsNullOrEmpty(id) || id.Length > 64) return false;
+            foreach (char c in id)
+            {
+                bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                          (c >= '0' && c <= '9') || c == '-' || c == '_';
+                if (!ok) return false;
+            }
+            return true;
+        }
+
+        private static uint Adler32(byte[] data)
+        {
+            uint a = 1, b = 0;
+            int i = 0;
+            while (i < data.Length)
+            {
+                int n = Math.Min(data.Length - i, 5552);
+                for (int k = 0; k < n; k++)
+                {
+                    a += data[i + k];
+                    b += a;
+                }
+                a %= 65521;
+                b %= 65521;
+                i += n;
+            }
+            return (b << 16) | a;
+        }
+
+        private static byte[] ZlibCompress(byte[] data)
+        {
+            byte[] raw;
+            using (MemoryStream ms = new MemoryStream())
+            {
+                using (DeflateStream ds = new DeflateStream(ms, CompressionMode.Compress, true))
+                {
+                    ds.Write(data, 0, data.Length);
+                }
+                raw = ms.ToArray();
+            }
+            uint ad = Adler32(data);
+            byte[] outBytes = new byte[2 + raw.Length + 4];
+            outBytes[0] = 0x78;
+            outBytes[1] = 0x9C;
+            Array.Copy(raw, 0, outBytes, 2, raw.Length);
+            int o = 2 + raw.Length;
+            outBytes[o] = (byte)(ad >> 24);
+            outBytes[o + 1] = (byte)(ad >> 16);
+            outBytes[o + 2] = (byte)(ad >> 8);
+            outBytes[o + 3] = (byte)ad;
+            return outBytes;
+        }
+
+        /** AES-256-CBC(PKCS7) 加密：返回 IV(16) + 密文（与 DecryptPayload 互逆） */
+        private static byte[] EncryptPayload(byte[] plain)
+        {
+            byte[] key;
+            using (SHA256 sha = SHA256.Create()) key = sha.ComputeHash(Encoding.UTF8.GetBytes(KeyPhrase));
+            byte[] iv = new byte[16];
+            using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) rng.GetBytes(iv);
+            using (Aes aes = Aes.Create())
+            {
+                aes.KeySize = 256;
+                aes.Mode = CipherMode.CBC;
+                aes.Padding = PaddingMode.PKCS7;
+                aes.Key = key;
+                aes.IV = iv;
+                using (MemoryStream outMs = new MemoryStream())
+                {
+                    outMs.Write(iv, 0, iv.Length);
+                    using (CryptoStream cs = new CryptoStream(outMs, aes.CreateEncryptor(), CryptoStreamMode.Write))
+                    {
+                        cs.Write(plain, 0, plain.Length);
+                        cs.FlushFinalBlock();
+                        return outMs.ToArray();
+                    }
+                }
+            }
+        }
+
+        private static byte[] ReadZipEntryCapped(ZipArchiveEntry entry, long max)
+        {
+            using (Stream s = entry.Open())
+            using (MemoryStream ms = new MemoryStream())
+            {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = s.Read(buf, 0, buf.Length)) > 0)
+                {
+                    if (ms.Length + n > max) throw new Exception("条目超过单文件上限（128 MiB）：" + entry.FullName);
+                    ms.Write(buf, 0, n);
+                }
+                return ms.ToArray();
+            }
+        }
+
+        /** 按 docs/xprplugin-format.md 构造 .xprplugin（AES-256-CBC 加密 payload）。 */
+        private static byte[] BuildXprPackage(string id, string name, string version, bool isServer,
+                                              byte[] manifest, List<KeyValuePair<string, byte[]>> files)
+        {
+            if (!IsValidId(id)) throw new Exception("插件清单 id 非法：" + id);
+            if (Encoding.UTF8.GetByteCount(name ?? "") > 64) throw new Exception("pluginName 超过 64 字节");
+            if (Encoding.UTF8.GetByteCount(version ?? "") > 32) throw new Exception("pluginVersion 超过 32 字节");
+            if (files.Count == 0 || files.Count > MaxFileCount) throw new Exception("文件数超出范围：" + files.Count);
+
+            long total = 12;
+            HashSet<string> fold = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, byte[]> f in files)
+            {
+                if (!IsSafePath(f.Key)) throw new Exception("路径非法：" + f.Key);
+                if (f.Value.Length > MaxSingleFileBytes) throw new Exception("单文件超过上限（128 MiB）：" + f.Key);
+                if (!fold.Add(f.Key)) throw new Exception("路径重复（大小写不敏感）：" + f.Key);
+                int plen = Encoding.UTF8.GetByteCount(f.Key);
+                if (plen > 1024) throw new Exception("路径过长：" + f.Key);
+                total += 2 + plen + 4 + f.Value.Length;
+            }
+            if (total > MaxArchiveBytes) throw new Exception("归档超过上限（256 MiB）");
+
+            byte[] archive;
+            using (MemoryStream arch = new MemoryStream((int)total))
+            {
+                byte[] amagic = Encoding.ASCII.GetBytes("XARCH1\0\0");
+                arch.Write(amagic, 0, 8);
+                byte[] tmp4 = new byte[4];
+                PutU32(tmp4, 0, (uint)files.Count);
+                arch.Write(tmp4, 0, 4);
+                foreach (KeyValuePair<string, byte[]> f in files)
+                {
+                    byte[] pb = Encoding.UTF8.GetBytes(f.Key);
+                    byte[] two = new byte[2];
+                    two[0] = (byte)(pb.Length & 0xff);
+                    two[1] = (byte)((pb.Length >> 8) & 0xff);
+                    arch.Write(two, 0, 2);
+                    arch.Write(pb, 0, pb.Length);
+                    PutU32(tmp4, 0, (uint)f.Value.Length);
+                    arch.Write(tmp4, 0, 4);
+                    arch.Write(f.Value, 0, f.Value.Length);
+                }
+                archive = arch.ToArray();
+            }
+            byte[] payload = EncryptPayload(ZlibCompress(archive));
+            if (payload.LongLength > MaxPayloadBytes) throw new Exception("payloadSize 超过上限（256 MiB）");
+
+            byte[] h = new byte[HeaderSize];
+            Array.Copy(Encoding.ASCII.GetBytes("XPRPLUG\0"), 0, h, 0, 8);
+            PutU32(h, OffFormatVersion, 1);
+            PutU32(h, OffHeaderSize, HeaderSize);
+            PutU32(h, OffFlags, (uint)((isServer ? 1 : 0) | 2));
+            PutU32(h, OffArchiveSize, (uint)archive.Length);
+            PutU32(h, OffPayloadOffset, HeaderSize);
+            PutU32(h, OffPayloadSize, (uint)(payload.Length & 0xffffffffL));
+            PutU32(h, OffPayloadSize + 4, (uint)((ulong)payload.Length >> 32));
+            Array.Copy(Sha256(payload), 0, h, OffPayloadSha, 32);
+            PutU32(h, 68, 1); // archiveVersion
+            WriteFixed(h, OffPluginId, 64, id);
+            WriteFixed(h, OffPluginName, 64, name);
+            WriteFixed(h, OffPluginVersion, 32, version);
+            Array.Copy(Sha256(manifest), 0, h, OffManifestSha, 32);
+            PutU32(h, OffFileCount, (uint)files.Count);
+            PutU32(h, OffHeaderCrc, Crc32(h, OffHeaderCrc));
+            byte[] result = new byte[HeaderSize + payload.Length];
+            Array.Copy(h, 0, result, 0, HeaderSize);
+            Array.Copy(payload, 0, result, HeaderSize, payload.Length);
+            return result;
+        }
+
+        /**
+         * 旧式 zip 载荷 → .xprplugin 字节列表（不执行任何东西）。
+         *  1) zip 根目录含 plugin.json / server-plugin.json：整个根目录视为一个插件目录（如 TYCHAT_HUB_PAYLOAD）
+         *  2) 否则查找 ExPlugin/<id>/ 与 ExPlugin/hub/ServerExPlugin/<id>/ 中含清单的目录，各转一个包
+         *     （如客户端安装器 TYCHAT_PAYLOAD 中内置的插件）
+         *  转换遵循 xprpack 的打包规则与输入上限；生成的包为加密 payload，最后用 ReadInfo 自校验。
+         */
+        internal static List<byte[]> ConvertZipPayload(byte[] zipBytes, out List<string> errors)
+        {
+            errors = new List<string>();
+            List<byte[]> outList = new List<byte[]>();
+            try
+            {
+                using (MemoryStream ms = new MemoryStream(zipBytes))
+                using (ZipArchive zip = new ZipArchive(ms, ZipArchiveMode.Read, false))
+                {
+                    if (zip.Entries.Count > MaxFileCount)
+                    {
+                        errors.Add("zip 条目数超过上限（" + MaxFileCount + "）");
+                        return outList;
+                    }
+                    Dictionary<string, ZipArchiveEntry> entries =
+                        new Dictionary<string, ZipArchiveEntry>(StringComparer.Ordinal);
+                    HashSet<string> fold = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (ZipArchiveEntry e in zip.Entries)
+                    {
+                        string ep = e.FullName;
+                        if (ep.EndsWith("/")) continue; // 目录条目
+                        if (!IsSafePath(ep))
+                        {
+                            errors.Add("zip 含不安全路径：" + ep);
+                            return outList;
+                        }
+                        if (!fold.Add(ep))
+                        {
+                            errors.Add("zip 含重复路径（大小写不敏感）：" + ep);
+                            return outList;
+                        }
+                        entries[ep] = e;
+                    }
+
+                    SortedSet<string> roots = new SortedSet<string>(StringComparer.Ordinal);
+                    if (entries.ContainsKey("plugin.json") || entries.ContainsKey("server-plugin.json"))
+                    {
+                        roots.Add("");
+                    }
+                    else
+                    {
+                        // 任意前导前缀下的 ExPlugin 插件目录：.../ExPlugin/<id>/(plugin|server-plugin).json
+                        // 或 .../ExPlugin/hub/ServerExPlugin/<id>/(plugin|server-plugin).json
+                        // （旧版 TYCHAT_PAYLOAD 的 zip 条目带 hat/dist/TYChat/ 这类应用前缀）
+                        foreach (string rel in entries.Keys)
+                        {
+                            string[] segs = rel.Split('/');
+                            int len = segs.Length;
+                            if (len < 2) continue;
+                            string leaf = segs[len - 1];
+                            if (leaf != "plugin.json" && leaf != "server-plugin.json") continue;
+                            string[] rootSegs = new string[len - 1];
+                            Array.Copy(segs, rootSegs, len - 1);
+                            string rootPath = string.Join("/", rootSegs);
+                            if (len >= 3 && segs[len - 3] == "ExPlugin")
+                                roots.Add(rootPath);
+                            else if (len >= 5 && segs[len - 5] == "ExPlugin" && segs[len - 4] == "hub" &&
+                                     segs[len - 3] == "ServerExPlugin")
+                                roots.Add(rootPath);
+                        }
+                    }
+                    if (roots.Count == 0)
+                    {
+                        errors.Add("zip 中没有插件目录（需要 plugin.json 或 server-plugin.json）");
+                        return outList;
+                    }
+
+                    foreach (string root in roots)
+                    {
+                        string prefix = root.Length == 0 ? "" : root + "/";
+                        List<KeyValuePair<string, ZipArchiveEntry>> items =
+                            new List<KeyValuePair<string, ZipArchiveEntry>>();
+                        HashSet<string> relSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        long estTotal = 12;
+                        bool ok = true;
+                        string rootLabel = root.Length == 0 ? "根目录" : root;
+                        foreach (KeyValuePair<string, ZipArchiveEntry> kv in entries)
+                        {
+                            string rel = kv.Key;
+                            if (prefix.Length > 0 && !rel.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                            string inRoot = prefix.Length == 0 ? rel : rel.Substring(prefix.Length);
+                            bool skip = false;
+                            foreach (string seg in inRoot.Split('/'))
+                                if (seg.StartsWith(".")) { skip = true; break; }
+                            if (skip) continue;
+                            if (inRoot == "settings" || inRoot.StartsWith("settings/", StringComparison.Ordinal)) continue;
+                            if (!IsSafePath(inRoot))
+                            {
+                                errors.Add(rootLabel + "：路径非法：" + inRoot);
+                                ok = false;
+                                continue;
+                            }
+                            if (!relSet.Add(inRoot))
+                            {
+                                errors.Add(rootLabel + "：重复路径（大小写不敏感）：" + inRoot);
+                                ok = false;
+                                continue;
+                            }
+                            ZipArchiveEntry ze = kv.Value;
+                            if (ze.Length > MaxSingleFileBytes)
+                            {
+                                errors.Add(rootLabel + "：文件超过单文件上限（128 MiB）：" + inRoot);
+                                ok = false;
+                                continue;
+                            }
+                            if (items.Count >= MaxFileCount || estTotal + ze.Length > MaxArchiveBytes)
+                            {
+                                errors.Add(rootLabel + "：超过归档上限（文件数/256 MiB）");
+                                ok = false;
+                                break;
+                            }
+                            estTotal += 2 + Encoding.UTF8.GetByteCount(inRoot) + 4 + ze.Length;
+                            items.Add(new KeyValuePair<string, ZipArchiveEntry>(inRoot, ze));
+                        }
+                        if (!ok) continue;
+
+                        foreach (KeyValuePair<string, ZipArchiveEntry> kv in items)
+                        {
+                            string[] segs = kv.Key.Split('/');
+                            for (int i = 1; i < segs.Length; i++)
+                            {
+                                if (relSet.Contains(string.Join("/", segs, 0, i)))
+                                {
+                                    errors.Add(rootLabel + "：路径冲突（文件与目录同名）：" + kv.Key);
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if (!ok) break;
+                        }
+                        if (!ok) continue;
+
+                        List<KeyValuePair<string, byte[]>> files = new List<KeyValuePair<string, byte[]>>();
+                        try
+                        {
+                            foreach (KeyValuePair<string, ZipArchiveEntry> kv in items)
+                                files.Add(new KeyValuePair<string, byte[]>(kv.Key, ReadZipEntryCapped(kv.Value, MaxSingleFileBytes)));
+                        }
+                        catch (Exception ex)
+                        {
+                            errors.Add(rootLabel + "：解压失败：" + ex.Message);
+                            continue;
+                        }
+
+                        byte[] manifest = null;
+                        string manifestName = null;
+                        foreach (KeyValuePair<string, byte[]> f in files)
+                            if (f.Key == "plugin.json") { manifest = f.Value; manifestName = "plugin.json"; break; }
+                        if (manifest == null)
+                            foreach (KeyValuePair<string, byte[]> f in files)
+                                if (f.Key == "server-plugin.json") { manifest = f.Value; manifestName = "server-plugin.json"; break; }
+                        if (manifest == null)
+                        {
+                            errors.Add(rootLabel + "：缺少 plugin.json / server-plugin.json");
+                            continue;
+                        }
+
+                        string json = Encoding.UTF8.GetString(manifest);
+                        string id = ExtractJsonString(json, "id");
+                        string name = ExtractJsonString(json, "name");
+                        string version = ExtractJsonString(json, "version");
+                        if (name.Length == 0) name = id;
+                        if (!IsValidId(id))
+                        {
+                            errors.Add(rootLabel + "：插件清单 id 非法：" + id);
+                            continue;
+                        }
+                        files.Sort(delegate(KeyValuePair<string, byte[]> a, KeyValuePair<string, byte[]> b)
+                        {
+                            return string.CompareOrdinal(a.Key, b.Key);
+                        });
+                        try
+                        {
+                            byte[] pkg = BuildXprPackage(id, name, version, manifestName == "server-plugin.json", manifest, files);
+                            ReadInfo(pkg); // 自校验
+                            outList.Add(pkg);
+                        }
+                        catch (Exception ex)
+                        {
+                            errors.Add(rootLabel + "：" + ex.Message);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                errors.Add("无法解析 zip 载荷：" + ex.Message);
+            }
+            return outList;
+        }
+    }
+
+    // =======================================================================
+    // 插件安装器（.exe）识别与统一导入：不执行被识别的 exe，只读 manifest 资源
+    // =======================================================================
+
+    internal sealed class EmbeddedPackage
+    {
+        public string Source = "";
+        public byte[] Bytes;
+        public PackageInfo Info;
+    }
+
+    internal sealed class ImportOutcome
+    {
+        public List<string> Imported = new List<string>();
+        public List<string> Errors = new List<string>();
+    }
+
+    internal static class InstallerReader
+    {
+        private const long MaxInstallerFileBytes = 512L * 1024 * 1024;
+        private const int MaxResourceCount = 64;
+        private const long MaxResourceBytes = 256L * 1024 * 1024;
+        // 同一份 exe 字节只加载一次：ReflectionOnlyLoad(byte[]) 会对同标识程序集报“已加载”
+        private static readonly Dictionary<string, Assembly> Loaded = new Dictionary<string, Assembly>();
+
+        private static byte[] ReadCapped(Stream s, long max, string label)
+        {
+            using (MemoryStream ms = new MemoryStream())
+            {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = s.Read(buf, 0, buf.Length)) > 0)
+                {
+                    if (ms.Length + n > max) throw new Exception(label + " 超过读取上限（" + max + " 字节）");
+                    ms.Write(buf, 0, n);
+                }
+                return ms.ToArray();
+            }
+        }
+
+        /**
+         * 从 .NET 程序集 exe 的 manifest 资源里识别插件包（不执行 exe）：
+         *  - 资源以 XPRPLUG 魔数开头 → 直接作为 .xprplugin（走 XprPackage.ReadInfo 全校验）；
+         *  - 资源是 zip → 按 ConvertZipPayload 转换旧式插件目录 zip（根插件目录 / ExPlugin 下的内置插件）。
+         */
+        internal static List<EmbeddedPackage> Read(string exePath, out List<string> errors)
+        {
+            errors = new List<string>();
+            List<EmbeddedPackage> packages = new List<EmbeddedPackage>();
+            FileInfo fi = new FileInfo(exePath);
+            if (fi.Length > MaxInstallerFileBytes)
+            {
+                errors.Add("安装器文件过大（上限 512 MiB）：" + fi.Length);
+                return packages;
+            }
+            byte[] raw = File.ReadAllBytes(exePath);
+            if (!(raw.Length >= 2 && raw[0] == 'M' && raw[1] == 'Z'))
+            {
+                errors.Add("不是可识别的插件安装器（不是 PE/.NET 程序集）");
+                return packages;
+            }
+            string cacheKey;
+            using (SHA256 sha = SHA256.Create()) cacheKey = Convert.ToBase64String(sha.ComputeHash(raw));
+            Assembly asm = null;
+            lock (Loaded) { Loaded.TryGetValue(cacheKey, out asm); }
+            if (asm == null)
+            {
+                try { asm = Assembly.ReflectionOnlyLoad(raw); }
+                catch (Exception ex)
+                {
+                    errors.Add("不是可识别的插件安装器（不是 .NET Framework 程序集，或与本次已读取的另一版本标识相同、请重启安装管理器后再试）：" + ex.Message);
+                    return packages;
+                }
+                lock (Loaded) { Loaded[cacheKey] = asm; }
+            }
+            string[] names;
+            try { names = asm.GetManifestResourceNames(); }
+            catch (Exception ex)
+            {
+                errors.Add("读取安装器资源失败：" + ex.Message);
+                return packages;
+            }
+            if (names.Length > MaxResourceCount)
+            {
+                errors.Add("安装器资源数超过上限（" + MaxResourceCount + "）");
+                return packages;
+            }
+            foreach (string name in names)
+            {
+                byte[] data;
+                try
+                {
+                    using (Stream s = asm.GetManifestResourceStream(name))
+                    {
+                        if (s == null) continue;
+                        data = ReadCapped(s, MaxResourceBytes, "资源 " + name);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    errors.Add("读取资源 " + name + " 失败：" + ex.Message);
+                    continue;
+                }
+                if (XprPackage.HasXprMagic(data))
+                {
+                    try
+                    {
+                        PackageInfo info = XprPackage.ReadInfo(data);
+                        packages.Add(new EmbeddedPackage { Source = name, Bytes = data, Info = info });
+                    }
+                    catch (Exception ex)
+                    {
+                        errors.Add("资源 " + name + "：不是有效的 .xprplugin：" + ex.Message);
+                    }
+                    continue;
+                }
+                if (XprPackage.HasZipMagic(data))
+                {
+                    bool legacyName = name == "TYCHAT_PAYLOAD" || name == "TYCHAT_HUB_PAYLOAD";
+                    List<string> zerrs = new List<string>();
+                    List<byte[]> converted = new List<byte[]>();
+                    try { converted = XprPackage.ConvertZipPayload(data, out zerrs); }
+                    catch (Exception ex) { zerrs.Add(ex.Message); }
+                    foreach (byte[] pkg in converted)
+                    {
+                        try
+                        {
+                            PackageInfo info = XprPackage.ReadInfo(pkg);
+                            packages.Add(new EmbeddedPackage { Source = name, Bytes = pkg, Info = info });
+                        }
+                        catch (Exception ex)
+                        {
+                            zerrs.Add("转换后的包校验失败：" + ex.Message);
+                        }
+                    }
+                    if (zerrs.Count > 0)
+                    {
+                        foreach (string e in zerrs) errors.Add("资源 " + name + "：" + e);
+                    }
+                    else if (converted.Count == 0 && legacyName)
+                    {
+                        errors.Add("资源 " + name + "：未找到可转换的插件目录（需要 plugin.json / server-plugin.json）");
+                    }
+                    continue;
+                }
+            }
+            if (packages.Count == 0 && errors.Count == 0)
+                errors.Add("不是可识别的插件安装器（没有内嵌 .xprplugin 或插件目录 zip）");
+            return packages;
+        }
+    }
+
+    internal static class PluginImporter
+    {
+        internal static byte[] ReadHead(string path, int n)
+        {
+            using (FileStream fs = File.OpenRead(path))
+            {
+                byte[] buf = new byte[n];
+                int got = 0;
+                while (got < n)
+                {
+                    int r = fs.Read(buf, got, n - got);
+                    if (r <= 0) break;
+                    got += r;
+                }
+                byte[] outBytes = new byte[got];
+                Array.Copy(buf, outBytes, got);
+                return outBytes;
+            }
+        }
+
+        /** 按内容分派导入：XPRPLUG → 单包；zip → .zipx；PE(.NET) → 插件安装器；覆盖导入会备份。 */
+        internal static ImportOutcome ImportFile(string path)
+        {
+            ImportOutcome o = new ImportOutcome();
+            if (!File.Exists(path)) throw new Exception("文件不存在：" + path);
+            byte[] head = ReadHead(path, 8);
+            if (XprPackage.HasXprMagic(head))
+            {
+                byte[] bytes = File.ReadAllBytes(path);
+                PackageInfo info = XprPackage.ReadInfo(bytes);
+                PluginLibrary.Import(bytes, true);
+                o.Imported.Add(info.Id + " " + info.Version);
+                return o;
+            }
+            if (XprPackage.HasZipMagic(head))
+            {
+                List<string> errs = new List<string>();
+                int n = PluginLibrary.ImportZipx(path, errs);
+                o.Imported.Add(n + " 个 .zipx 插件");
+                o.Errors.AddRange(errs);
+                return o;
+            }
+            if (head.Length >= 2 && head[0] == 'M' && head[1] == 'Z')
+            {
+                List<string> readErrors;
+                List<EmbeddedPackage> pkgs = InstallerReader.Read(path, out readErrors);
+                o.Errors.AddRange(readErrors);
+                foreach (EmbeddedPackage p in pkgs)
+                {
+                    try
+                    {
+                        PluginLibrary.Import(p.Bytes, true);
+                        o.Imported.Add(p.Info.Id + " " + p.Info.Version);
+                    }
+                    catch (Exception ex)
+                    {
+                        o.Errors.Add(p.Info.Id + "：" + ex.Message);
+                    }
+                }
+                return o;
+            }
+            throw new Exception("不是受支持的插件包或插件安装器：" + Path.GetFileName(path));
+        }
     }
 
     // =======================================================================
@@ -942,7 +1554,7 @@ namespace TYChatOfficialPlugins
 
             // ---- 第三方插件（导入到插件库，再安装到客户端/服务端）----
             Label libLabel = new Label();
-            libLabel.Text = "第三方插件（从 .xprplugin 导入到插件库，再安装到目标客户端 / 服务端）：";
+            libLabel.Text = "第三方插件（从 .xprplugin / 插件安装器导入到插件库，再安装到目标客户端 / 服务端）：";
             libLabel.Location = new Point(16, 342);
             libLabel.AutoSize = true;
             Controls.Add(libLabel);
@@ -964,7 +1576,7 @@ namespace TYChatOfficialPlugins
             Controls.Add(m_libList);
 
             m_importPkgBtn = new Button();
-            m_importPkgBtn.Text = "导入 .xprplugin…";
+            m_importPkgBtn.Text = "导入插件包 / 安装器…";
             m_importPkgBtn.Location = new Point(16, 490);
             m_importPkgBtn.Width = 140;
             m_importPkgBtn.Click += OnImportThirdParty;
@@ -1272,14 +1884,14 @@ namespace TYChatOfficialPlugins
             string file;
             using (OpenFileDialog dlg = new OpenFileDialog())
             {
-                dlg.Title = "选择第三方插件包（.xprplugin）";
-                dlg.Filter = "XPR 插件包 (*.xprplugin)|*.xprplugin|所有文件 (*.*)|*.*";
+                dlg.Title = "选择插件包（.xprplugin / .zipx）或插件安装器（.exe）";
+                dlg.Filter = "插件包或插件安装器 (*.xprplugin;*.zipx;*.exe)|*.xprplugin;*.zipx;*.exe|所有文件 (*.*)|*.*";
                 if (dlg.ShowDialog(this) != DialogResult.OK) return;
                 file = dlg.FileName;
             }
 
-            byte[] bytes;
-            try { bytes = File.ReadAllBytes(file); }
+            byte[] head;
+            try { head = PluginImporter.ReadHead(file, 8); }
             catch (Exception ex)
             {
                 MessageBox.Show(this, "读取文件失败：\r\n" + ex.Message, "导入失败",
@@ -1287,34 +1899,103 @@ namespace TYChatOfficialPlugins
                 return;
             }
 
-            PackageInfo info;
-            try { info = XprPackage.ReadInfo(bytes); }
+            if (XprPackage.HasZipMagic(head))
+            {
+                ImportZipxFile(file, true);
+                return;
+            }
+
+            List<EmbeddedPackage> pkgs = new List<EmbeddedPackage>();
+            List<string> errors = new List<string>();
+            try
+            {
+                if (XprPackage.HasXprMagic(head))
+                {
+                    byte[] bytes = File.ReadAllBytes(file);
+                    PackageInfo info = XprPackage.ReadInfo(bytes);
+                    pkgs.Add(new EmbeddedPackage { Source = Path.GetFileName(file), Bytes = bytes, Info = info });
+                }
+                else if (head.Length >= 2 && head[0] == 'M' && head[1] == 'Z')
+                {
+                    pkgs = InstallerReader.Read(file, out errors);
+                }
+                else
+                {
+                    errors.Add("不是受支持的插件包或插件安装器（需要 .xprplugin、.zipx 或插件安装器 .exe）");
+                }
+            }
             catch (Exception ex)
             {
-                MessageBox.Show(this, "不是有效的 .xprplugin：\r\n\r\n" + ex.Message, "导入失败",
+                errors.Add(ex.Message);
+            }
+
+            if (errors.Count > 0 || pkgs.Count == 0)
+            {
+                if (errors.Count == 0) errors.Add("没有找到可导入的插件包");
+                MessageBox.Show(this, "导入失败：\r\n\r\n" + string.Join("\r\n", errors.ToArray()), "导入失败",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
 
-            string dest = Path.Combine(PluginLibrary.RootDir(), info.Id);
-            if (Directory.Exists(dest))
+            ImportPackagesToLibrary(pkgs);
+        }
+
+        private void ImportPackagesToLibrary(List<EmbeddedPackage> pkgs)
+        {
+            List<string> errors = new List<string>();
+            List<string> imported = new List<string>();
+            HashSet<string> ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool exists = false;
+            foreach (EmbeddedPackage p in pkgs)
+            {
+                if (!ids.Add(p.Info.Id))
+                    errors.Add("安装器里出现重复插件 id：" + p.Info.Id);
+                if (Directory.Exists(Path.Combine(PluginLibrary.RootDir(), p.Info.Id)))
+                    exists = true;
+            }
+            if (errors.Count > 0)
+            {
+                MessageBox.Show(this, "导入失败：\r\n\r\n" + string.Join("\r\n", errors.ToArray()), "导入失败",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (exists)
             {
                 DialogResult r = MessageBox.Show(this,
-                    "插件库里已有「" + info.Name + "」（" + info.Id + "）。\r\n\r\n覆盖导入吗？",
+                    "插件库里已有同名插件。\r\n\r\n覆盖导入吗？（旧版本会备份到插件库的 .backups）",
                     "已存在", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
                 if (r != DialogResult.Yes) return;
             }
 
-            try { PluginLibrary.Import(bytes, true); }
-            catch (Exception ex)
+            foreach (EmbeddedPackage p in pkgs)
             {
-                MessageBox.Show(this, "导入失败：\r\n" + ex.Message, "导入失败",
-                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
+                try
+                {
+                    PluginLibrary.Import(p.Bytes, true);
+                    imported.Add(p.Info.Id + " " + p.Info.Version);
+                }
+                catch (Exception ex)
+                {
+                    errors.Add(p.Info.Id + "：" + ex.Message);
+                }
             }
-
             RefreshLibrary();
-            m_hint.Text = "已导入到插件库：" + info.Id + "（" + (info.Kind == "server" ? "服务端" : "客户端") + "插件）";
+            int total = imported.Count;
+            if (errors.Count > 0)
+            {
+                MessageBox.Show(this,
+                    "已导入 " + total + " 个插件，失败 " + errors.Count + " 个：\r\n\r\n" +
+                    string.Join("\r\n", errors.ToArray()),
+                    "导入安装器", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            else
+            {
+                MessageBox.Show(this,
+                    "已导入 " + total + " 个插件到插件库：" + string.Join("、", imported.ToArray()) +
+                    "\r\n\r\n在列表里选中后点「安装到客户端」或「安装到服务端」即可。",
+                    "导入完成", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            m_hint.Text = "已导入 " + total + " 个插件到插件库" + (errors.Count > 0 ? "（" + errors.Count + " 个失败）" : "");
         }
 
         private void OnInstallToClient(object sender, EventArgs e)
@@ -1532,7 +2213,7 @@ namespace TYChatOfficialPlugins
             "静默参数（可组合；/ 与 -- 前缀等价，大小写不敏感）：\r\n" +
             "  /S, --silent              不显示窗口、不弹任何提示\r\n" +
             "  /DIR=<目录>               指定 TYChat 安装目录；不给则自动搜索\r\n" +
-            "  /import=<文件>            导入一个 .xprplugin 到插件库（不自动安装）\r\n" +
+            "  /import=<文件>            导入插件包（.xprplugin / .zipx）或插件安装器 (.exe) 到插件库（不自动安装）\r\n" +
             "  /install=<插件id>         从插件库安装指定插件；配合 /target=\r\n" +
             "  /target=client|server     安装目标：客户端（默认）或服务端\r\n" +
             "  /zipx=<文件.zipx>         导入 .zipx 插件集合到插件库（集合内全部插件）\r\n" +
@@ -1563,6 +2244,7 @@ namespace TYChatOfficialPlugins
             "说明：\r\n" +
             "  - 插件库位置：<本程序所在目录>\\PluginLibrary\\\r\n" +
             "  - 官方插件：hub（服务端）、ExPluginManager（插件管理，随客户端自带）\r\n" +
+            "  - 插件安装器（.exe）：.NET 程序集；只读内嵌的 .xprplugin 或可转换的旧式 zip 载荷，不运行该 exe\r\n" +
             "  - 覆盖安装前请先退出 TYChat / 停止 Hub；运行中会拒绝覆盖\r\n" +
             "  - 客户端插件装到 <安装目录>\\ExPlugin\\<id>\\；\r\n" +
             "    服务端插件装到 <安装目录>\\ExPlugin\\hub\\ServerExPlugin\\<id>\\\r\n" +
@@ -1601,7 +2283,7 @@ namespace TYChatOfficialPlugins
                 }
                 if (k == "import")
                 {
-                    if (val.Length == 0) throw new ArgumentException("/import= 需要一个 .xprplugin 文件：/import=<文件>");
+                    if (val.Length == 0) throw new ArgumentException("/import= 需要一个插件包（.xprplugin / .zipx）或插件安装器 (.exe) 文件：/import=<文件>");
                     o.ImportFile = val;
                     continue;
                 }
@@ -1711,8 +2393,9 @@ namespace TYChatOfficialPlugins
 
             if (importFile.Length > 0)
             {
-                byte[] bytes = File.ReadAllBytes(importFile);
-                PluginLibrary.Import(bytes, true);
+                ImportOutcome outcome = PluginImporter.ImportFile(importFile);
+                if (outcome.Errors.Count > 0)
+                    throw new Exception("导入插件失败：" + string.Join("；", outcome.Errors.ToArray()));
                 // 只导入到插件库；要安装到客户端/服务端必须显式给 /install=<id>
                 if (installId.Length == 0) return;
             }

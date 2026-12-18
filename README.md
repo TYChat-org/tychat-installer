@@ -8,7 +8,7 @@ TYChat 安装器源码集合：C# 单文件安装器（用 .NET Framework 4 的 
 |---|---|
 | `csharp/TYChatSetup.cs` | 客户端安装器：内嵌 `payload.zip`，解压到目标目录；支持 `/S`、`/DIR=`、`/uninstall` 等 |
 | `csharp/HubSetup.cs` | Hub 插件安装器（把 Hub 安装进客户端 `ExPlugin\hub` 等） |
-| `csharp/OfficialPluginsSetup.cs` | 官方插件安装管理器：内置 / 导入 `.xprplugin`、插件库、导出/导入 `.zipx` 集合；静默参数见 `/help`（`/S`、`/DIR=`、`/import=`、`/install=`、`/target=`、`/zipx=`、`/export=`、`/uninstall`） |
+| `csharp/OfficialPluginsSetup.cs` | 官方插件安装管理器：内置 / 导入 `.xprplugin`、插件库、导出/导入 `.zipx` 集合、识别插件安装器 `.exe`（.NET 内嵌 `.xprplugin` 或旧式 zip 载荷转换）；静默参数见 `/help`（`/S`、`/DIR=`、`/import=`、`/install=`、`/target=`、`/zipx=`、`/export=`、`/uninstall`） |
 | `tychat.iss` / `tychat.nsi` | 历史 Inno / NSIS 安装脚本（仅参考） |
 | `csharp/*.ico`、`csharp/app.manifest` | 图标与清单资源 |
 
@@ -39,7 +39,7 @@ pwsh -NoProfile -File scripts/build-installer.ps1 -OfficialPlugins   # 单独构
 |---|---|
 | `/S`、`--silent` | 静默：不显示窗口、不弹提示 |
 | `/DIR=<目录>`、`--dir=` | 指定 TYChat 安装目录（默认自动搜索） |
-| `/import=<文件>` | 导入一个 `.xprplugin` 到插件库（不自动安装） |
+| `/import=<文件>` | 按内容分派导入：`.xprplugin`、`.zipx`，或插件安装器 `.exe`（.NET 程序集；读取内嵌 `.xprplugin` 或把旧式 zip 载荷转换成 `.xprplugin`）到插件库（不自动安装） |
 | `/install=<插件id>` | 从插件库安装指定插件，配合 `/target=` |
 | `/target=client\|server` | 安装目标：客户端（默认）或服务端 |
 | `/zipx=<文件.zipx>` | 导入 `.zipx` 插件集合（集合内全部插件） |
@@ -48,6 +48,15 @@ pwsh -NoProfile -File scripts/build-installer.ps1 -OfficialPlugins   # 单独构
 | `/help`、`/?`、`-h`、`--help` | 显示参数说明（弹窗） |
 
 退出码：0 = 成功；1 = 失败。
+
+## 插件安装器（.exe）识别
+
+- 入口：GUI 的「导入插件包 / 安装器…」与静默 `/import=<文件>` 按**文件内容**分派；`.exe` 仅识别 **.NET Framework 程序集**形式。
+- 内嵌 `.xprplugin`：读 manifest 资源，按 `XPRPLUG\0` 魔数识别（资源名不限，建议 `TYCHAT_PLUGIN_<id>`），再走完整 `XprPackage` 校验后导入插件库。
+- 旧式 zip 载荷：资源为 zip 时把其中插件目录转换为 `.xprplugin`（加密 payload）再导入：zip 根目录含清单（如 `TYCHAT_HUB_PAYLOAD`），或 zip 内 `ExPlugin/<id>/`、`ExPlugin/hub/ServerExPlugin/<id>/` 含清单（如 `TYCHAT_PAYLOAD`，允许带前导路径前缀）。
+- **不执行**被识别的 exe；只读资源。读取上限：exe ≤ 512 MiB、资源 ≤ 256 MiB、资源数 ≤ 64；内嵌包仍受 `.xprplugin` 全部输入上限约束。
+- v1 不校验 Authenticode 签名；识别不等于信任。NSIS / Inno / 自解压等其它安装器形式不支持。
+- 完整格式约定见 `tychat-protocol` 仓的 `docs/xprplugin-format.md` §7。
 
 ## License
 

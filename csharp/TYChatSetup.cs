@@ -1,4 +1,4 @@
-// TYChat 安装器（C# / .NET Framework 4.8）
+// TYChat 安装器（C# / .NET 10，WinForms；dotnet publish 为自包含单文件）
 //
 // 为什么不用 NSIS/Inno：
 //   它们的安装器启动时要把自身解压到 %TEMP%。本机上 %TEMP% 被限制成只读，
@@ -69,7 +69,7 @@ namespace TYChatSetup
             bool uninstall = false;
 
             // 独立的 Uninstall.exe 默认就是卸载模式
-            string selfName = Path.GetFileNameWithoutExtension(Assembly.GetExecutingAssembly().Location);
+            string selfName = Path.GetFileNameWithoutExtension(Environment.ProcessPath);
             if (selfName != null && selfName.StartsWith("Uninstall", StringComparison.OrdinalIgnoreCase))
             {
                 uninstall = true;
@@ -102,7 +102,7 @@ namespace TYChatSetup
                 string logPath = null;
                 try
                 {
-                    string selfDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+                    string selfDir = AppContext.BaseDirectory;
                     logPath = Path.Combine(selfDir, "setup-error.log");
                     File.WriteAllText(logPath,
                         DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\r\n" + ex.ToString());
@@ -205,7 +205,7 @@ namespace TYChatSetup
         {
             try
             {
-                string self = Assembly.GetExecutingAssembly().Location;
+                string self = Environment.ProcessPath;
                 if (string.IsNullOrEmpty(self) || !File.Exists(self)) return;
 
                 // 读取自身签名中的证书
@@ -407,7 +407,7 @@ namespace TYChatSetup
             // 万一缺失，再退回复制安装器自身，保证卸载入口始终存在。
             if (File.Exists(Paths.UninstallExe)) return;
 
-            string self = Assembly.GetExecutingAssembly().Location;
+            string self = Environment.ProcessPath;
             try
             {
                 File.Copy(self, Paths.UninstallExe, true);
@@ -438,7 +438,7 @@ namespace TYChatSetup
     {
         public static void Run(bool silent)
         {
-            string self = Assembly.GetExecutingAssembly().Location;
+            string self = Environment.ProcessPath;
             string installDir = Paths.InstallDir;
 
             bool alreadyMoved = false;

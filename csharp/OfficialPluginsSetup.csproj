@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>OfficialPluginsSetup</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon Condition="'$(AppIcon)' != '' and Exists('$(AppIcon)')">$(AppIcon)</ApplicationIcon>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="OfficialPluginsSetup.cs" />
+    <EmbeddedResource Include="$(HubPkgZip)" LogicalName="TYCHAT_PLUGIN_HUB" Condition="'$(HubPkgZip)' != '' and Exists('$(HubPkgZip)')" />
+    <EmbeddedResource Include="$(ManagerPkgZip)" LogicalName="TYCHAT_PLUGIN_EXPLUGINMANAGER" Condition="'$(ManagerPkgZip)' != '' and Exists('$(ManagerPkgZip)')" />
+  </ItemGroup>
+</Project>

@@ -4,3 +4,7 @@ bin/
 *.log
 Thumbs.db
 .DS_Store
+
+# dotnet build output
+csharp/bin/
+csharp/obj/

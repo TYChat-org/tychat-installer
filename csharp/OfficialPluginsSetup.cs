@@ -15,6 +15,7 @@ using System.Drawing;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
+using System.Reflection.Metadata;
 using System.Security.Cryptography;
 using System.Text;
 using System.Windows.Forms;
@@ -911,8 +912,66 @@ namespace TYChatOfficialPlugins
         private const long MaxInstallerFileBytes = 512L * 1024 * 1024;
         private const int MaxResourceCount = 64;
         private const long MaxResourceBytes = 256L * 1024 * 1024;
-        // 同一份 exe 字节只加载一次：ReflectionOnlyLoad(byte[]) 会对同标识程序集报“已加载”
-        private static readonly Dictionary<string, Assembly> Loaded = new Dictionary<string, Assembly>();
+        // .NET 10 已移除 ReflectionOnlyLoad（.NET Framework 专用）。
+        // 改为用 System.Reflection.Metadata 只读 PE 元数据里的嵌入资源：不加载程序集，也不执行代码。
+        private static Dictionary<string, byte[]> ReadEmbeddedResources(byte[] raw)
+        {
+            using (var pe = new System.Reflection.PortableExecutable.PEReader(new MemoryStream(raw)))
+            {
+                if (!pe.HasMetadata) return null;
+                var md = pe.GetMetadataReader();
+                var result = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+                int rva = pe.PEHeaders.CorHeader.ResourcesDirectory.RelativeVirtualAddress;
+                if (rva == 0) return result;
+                // 资源 RVA → 所在 section 的原始文件偏移（PointerToRawData + 节内偏移），
+                // 再用整个镜像的 PEMemoryBlock 按文件偏移取内容（GetSectionData 返回的是整节数据）
+                int resFileOffset = -1;
+                foreach (var sh in pe.PEHeaders.SectionHeaders)
+                {
+                    if (rva >= sh.VirtualAddress && rva < sh.VirtualAddress + Math.Max(sh.VirtualSize, sh.SizeOfRawData))
+                    {
+                        resFileOffset = sh.PointerToRawData + (rva - sh.VirtualAddress);
+                        break;
+                    }
+                }
+                if (resFileOffset < 0) throw new Exception("找不到资源目录所在的 PE 节");
+                var image = pe.GetEntireImage();
+                var entries = new List<KeyValuePair<string, long>>();
+                foreach (var handle in md.ManifestResources)
+                {
+                    var mr = md.GetManifestResource(handle);
+                    if (!mr.Implementation.IsNil) continue; // 只取嵌入 PE 的资源（排除链接到外部文件的）
+                    // ManifestResource 只有 Offset（相对 Resources 目录），大小要由相邻条目/目录总长推导
+                    entries.Add(new KeyValuePair<string, long>(md.GetString(mr.Name), mr.Offset));
+                }
+                entries.Sort((a, b) => a.Value.CompareTo(b.Value));
+                long total = pe.PEHeaders.CorHeader.ResourcesDirectory.Size;
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    long start = entries[i].Value;
+                    long end = i + 1 < entries.Count ? entries[i + 1].Value : total;
+                    long size = end - start;
+                    if (size < 4)
+                    {
+                        throw new Exception("资源 " + entries[i].Key + " 数据头不完整");
+                    }
+                    // 嵌入资源格式：4 字节小端长度 + 实际数据（与 .NET Framework Assembly.GetManifestResourceStream 一致）
+                    var hdr = image.GetContent((int)(resFileOffset + start), 4);
+                    byte[] hb = new byte[4];
+                    hdr.CopyTo(hb);
+                    int declared = BitConverter.ToInt32(hb, 0);
+                    if (declared < 0 || declared > MaxResourceBytes || declared > size - 4)
+                    {
+                        throw new Exception("资源 " + entries[i].Key + " 长度非法（" + declared + "，可用 " + (size - 4) + "）");
+                    }
+                    var content = image.GetContent((int)(resFileOffset + start + 4), declared);
+                    byte[] bytes = new byte[content.Length];
+                    content.CopyTo(bytes);
+                    result[entries[i].Key] = bytes;
+                }
+                return result;
+            }
+        }
 
         private static byte[] ReadCapped(Stream s, long max, string label)
         {
@@ -950,48 +1009,27 @@ namespace TYChatOfficialPlugins
                 errors.Add("不是可识别的插件安装器（不是 PE/.NET 程序集）");
                 return packages;
             }
-            string cacheKey;
-            using (SHA256 sha = SHA256.Create()) cacheKey = Convert.ToBase64String(sha.ComputeHash(raw));
-            Assembly asm = null;
-            lock (Loaded) { Loaded.TryGetValue(cacheKey, out asm); }
-            if (asm == null)
-            {
-                try { asm = Assembly.ReflectionOnlyLoad(raw); }
-                catch (Exception ex)
-                {
-                    errors.Add("不是可识别的插件安装器（不是 .NET Framework 程序集，或与本次已读取的另一版本标识相同、请重启安装管理器后再试）：" + ex.Message);
-                    return packages;
-                }
-                lock (Loaded) { Loaded[cacheKey] = asm; }
-            }
-            string[] names;
-            try { names = asm.GetManifestResourceNames(); }
+            Dictionary<string, byte[]> resources;
+            try { resources = ReadEmbeddedResources(raw); }
             catch (Exception ex)
             {
-                errors.Add("读取安装器资源失败：" + ex.Message);
+                errors.Add("不是可识别的插件安装器（读取内嵌资源失败）：" + ex.Message);
                 return packages;
             }
-            if (names.Length > MaxResourceCount)
+            if (resources == null)
+            {
+                errors.Add("不是可识别的插件安装器（PE 中没有 .NET 元数据）");
+                return packages;
+            }
+            if (resources.Count > MaxResourceCount)
             {
                 errors.Add("安装器资源数超过上限（" + MaxResourceCount + "）");
                 return packages;
             }
-            foreach (string name in names)
+            foreach (KeyValuePair<string, byte[]> kv in resources)
             {
-                byte[] data;
-                try
-                {
-                    using (Stream s = asm.GetManifestResourceStream(name))
-                    {
-                        if (s == null) continue;
-                        data = ReadCapped(s, MaxResourceBytes, "资源 " + name);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    errors.Add("读取资源 " + name + " 失败：" + ex.Message);
-                    continue;
-                }
+                string name = kv.Key;
+                byte[] data = kv.Value;
                 if (XprPackage.HasXprMagic(data))
                 {
                     try
@@ -1222,7 +1260,7 @@ namespace TYChatOfficialPlugins
         public static string RootDir()
         {
             // 管理器自己的插件库目录：<exe 所在目录>\PluginLibrary（导入到“它自己的目录”）
-            string exeDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+            string exeDir = AppContext.BaseDirectory;
             return Path.Combine(exeDir, "PluginLibrary");
         }
 
@@ -2465,7 +2503,7 @@ namespace TYChatOfficialPlugins
         {
             try
             {
-                string dir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+                string dir = AppContext.BaseDirectory;
                 File.WriteAllText(Path.Combine(dir, "officialplugins-setup-error.log"),
                     DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\r\n" + ex.ToString());
             }

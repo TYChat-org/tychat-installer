@@ -1,6 +1,8 @@
 # tychat-installer
 
-TYChat 安装器源码集合：C# 单文件安装器（用 .NET Framework 4 的 `csc.exe` 编译，不依赖 NSIS / Inno / 外部运行时）。
+TYChat 安装器源码集合：C# / .NET 10 WinForms 安装器（SDK 风格 `.csproj`，用 `dotnet publish` 以**框架依赖**方式发布：产物为 exe + 同目录的 dll/runtimeconfig/deps；目标机需安装 .NET 10 Desktop Runtime；不依赖 NSIS / Inno）。
+
+> 说明：本机 NuGet 源不可达、缓存里没有 .NET 10 的 runtime pack 与 ILLink.Tasks，所以当前脚本使用框架依赖多文件发布（无 RID、无 `PublishSingleFile`）。网络可用后可改用自包含单文件：`dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true`，但内嵌 payload 的读取方式不需要改（`Assembly.GetManifestResourceStream`）。
 
 ## 目录
 
@@ -10,6 +12,7 @@ TYChat 安装器源码集合：C# 单文件安装器（用 .NET Framework 4 的 
 | `csharp/HubSetup.cs` | Hub 插件安装器（把 Hub 安装进客户端 `ExPlugin\hub` 等） |
 | `csharp/OfficialPluginsSetup.cs` | 官方插件安装管理器：内置 / 导入 `.xprplugin`、插件库、导出/导入 `.zipx` 集合、识别插件安装器 `.exe`（.NET 内嵌 `.xprplugin` 或旧式 zip 载荷转换）；静默参数见 `/help`（`/S`、`/DIR=`、`/import=`、`/install=`、`/target=`、`/zipx=`、`/export=`、`/uninstall`） |
 | `tychat.iss` / `tychat.nsi` | 历史 Inno / NSIS 安装脚本（仅参考） |
+| `csharp/*.csproj` | 三个 SDK 风格项目（`TargetFramework=net10.0-windows`，`UseWindowsForms`）；payload 与图标通过 MSBuild 属性 `PayloadZip/PayloadName/HubPkgZip/ManagerPkgZip/AppIcon` 传入 |
 | `csharp/*.ico`、`csharp/app.manifest` | 图标与清单资源 |
 
 `OfficialPluginsSetup.cs` 内含 `.xprplugin` 解析/解密与 `.zipx` 处理的独立实现；格式契约见
@@ -19,6 +22,8 @@ TYChat 安装器源码集合：C# 单文件安装器（用 .NET Framework 4 的 
 
 本仓只放安装器源码，**构建/签名由伞仓 `tychat` 的发布脚本编排**（`scripts/build-installer.ps1`、
 `scripts/build-all.ps1`），因为需要其他子仓的产物：
+
+需要 .NET 10 SDK（`dotnet --list-sdks` 含 10.0.x；含 `Microsoft.WindowsDesktop.App.Ref`）与 .NET 10 WindowsDesktop 运行时（运行框架依赖产物需要）。框架依赖发布本身不额外下载 NuGet 包。
 
 ```powershell
 # 在伞仓 tychat 根目录（已拉齐 submodules）
@@ -51,7 +56,7 @@ pwsh -NoProfile -File scripts/build-installer.ps1 -OfficialPlugins   # 单独构
 
 ## 插件安装器（.exe）识别
 
-- 入口：GUI 的「导入插件包 / 安装器…」与静默 `/import=<文件>` 按**文件内容**分派；`.exe` 仅识别 **.NET Framework 程序集**形式。
+- 入口：GUI 的「导入插件包 / 安装器…」与静默 `/import=<文件>` 按**文件内容**分派；`.exe` 仅识别带 **PE 内嵌 Manifest 资源的 .NET 程序集**形式（旧 .NET Framework 安装器；已实测可识别并导入）。**已知限制**：.NET 10 安装器的 payload 在旁边的 `*Setup.dll` 的托管资源里（单文件发布时在 bundle 内），不在 exe 的 PE 资源表里，所以新安装器 exe 暂不能被本入口当作「插件安装器」识别。
 - 内嵌 `.xprplugin`：读 manifest 资源，按 `XPRPLUG\0` 魔数识别（资源名不限，建议 `TYCHAT_PLUGIN_<id>`），再走完整 `XprPackage` 校验后导入插件库。
 - 旧式 zip 载荷：资源为 zip 时把其中插件目录转换为 `.xprplugin`（加密 payload）再导入：zip 根目录含清单（如 `TYCHAT_HUB_PAYLOAD`），或 zip 内 `ExPlugin/<id>/`、`ExPlugin/hub/ServerExPlugin/<id>/` 含清单（如 `TYCHAT_PAYLOAD`，允许带前导路径前缀）。
 - **不执行**被识别的 exe；只读资源。读取上限：exe ≤ 512 MiB、资源 ≤ 256 MiB、资源数 ≤ 64；内嵌包仍受 `.xprplugin` 全部输入上限约束。

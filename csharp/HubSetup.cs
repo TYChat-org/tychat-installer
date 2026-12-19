@@ -79,7 +79,7 @@ namespace TYChatHubSetup
         {
             try
             {
-                string dir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+                string dir = AppContext.BaseDirectory;
                 File.WriteAllText(Path.Combine(dir, "hub-setup-error.log"),
                     DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\r\n" + ex.ToString());
             }

@@ -16,6 +16,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="OfficialPluginsSetup.cs" />
+    <Compile Include="XrEd25519.cs" />
     <EmbeddedResource Include="$(HubPkgZip)" LogicalName="TYCHAT_PLUGIN_HUB" Condition="'$(HubPkgZip)' != '' and Exists('$(HubPkgZip)')" />
     <EmbeddedResource Include="$(ManagerPkgZip)" LogicalName="TYCHAT_PLUGIN_EXPLUGINMANAGER" Condition="'$(ManagerPkgZip)' != '' and Exists('$(ManagerPkgZip)')" />
   </ItemGroup>

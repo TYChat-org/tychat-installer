@@ -18,6 +18,8 @@ using System.Reflection;
 using System.Reflection.Metadata;
 using System.Security.Cryptography;
 using System.Text;
+using System.Net.Http;
+using System.Text.Json;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -74,8 +76,48 @@ namespace TYChatOfficialPlugins
         public long PayloadSize;
     }
 
+    internal sealed class SigInfo
+    {
+        public bool Signed;
+        public bool Valid;
+        public int Alg;
+        public string KeyId = "";
+        public string Reason = "";
+    }
+
     internal static class XprPackage
     {
+        /// <summary>
+        /// 验证 .xprplugin 的可选发布者签名（reserved 区 XSIG / Ed25519，规范见 protocol/docs/xprplugin-format.md §1.1）。
+        /// 未签名：Signed=false；签名存在但无效：Signed=true, Valid=false。
+        /// </summary>
+        public static SigInfo VerifySignature(byte[] pkg)
+        {
+            SigInfo s = new SigInfo();
+            if (pkg == null || pkg.Length < 384) return s;
+            if (!(pkg[272] == (byte)'X' && pkg[273] == (byte)'S' && pkg[274] == (byte)'I' && pkg[275] == (byte)'G')) return s;
+            s.Signed = true;
+            s.Alg = pkg[276];
+            byte[] pub = new byte[32];
+            Array.Copy(pkg, 280, pub, 0, 32);
+            byte[] sig = new byte[64];
+            Array.Copy(pkg, 312, sig, 0, 64);
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] h = sha.ComputeHash(pub);
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < 8; i++) sb.Append(h[i].ToString("x2"));
+                s.KeyId = sb.ToString();
+            }
+            if (s.Alg != 1) { s.Reason = "不支持的签名算法：" + s.Alg; return s; }
+            byte[] msg = new byte[pkg.Length];
+            Array.Copy(pkg, msg, pkg.Length);
+            for (int i = 272; i < 384; i++) msg[i] = 0; // 签名输入：reserved 112 字节清零
+            s.Valid = XprEd25519.Ed25519.Verify(pub, msg, sig);
+            if (!s.Valid) s.Reason = "签名验证失败（包内容被改动，或不是该发布者签发的）";
+            return s;
+        }
+
         private const int HeaderSize = 384;
         private const int OffFormatVersion = 8;
         private const int OffHeaderSize = 12;
@@ -1303,13 +1345,93 @@ namespace TYChatOfficialPlugins
             return outList;
         }
 
-        /** 从 .xprplugin 字节导入到插件库自己的目录（<root>\<id>\）。 */
+        /** 从 .xprplugin 字节导入到插件库自己的目录（<root>\<id>\）。带签名但无效的包拒绝导入。 */
         public static PackageInfo Import(byte[] pkg, bool overwrite)
         {
+            SigInfo sig = XprPackage.VerifySignature(pkg);
+            if (sig.Signed && !sig.Valid)
+                throw new Exception("签名无效（包可能被篡改），拒绝导入：" + sig.Reason);
+            PackageInfo info0 = XprPackage.ReadInfo(pkg);
+            string oldPkg = PackagePath(info0.Id);
+            if (overwrite && File.Exists(oldPkg))
+            {
+                // 覆盖前把旧的原始包也备份到 .backups（回滚 /rollback 用）
+                try { BackupPackage(info0.Id, File.ReadAllBytes(oldPkg)); } catch { }
+            }
             PackageInfo info = XprPackage.Install(pkg, RootDir(), overwrite);
             // 同时保留原始 .xprplugin（导出 .zipx 集合时用）
             try { File.WriteAllBytes(PackagePath(info.Id), pkg); } catch { }
+            if (sig.Signed && sig.Valid) RememberPublisher(sig.KeyId);
             return info;
+        }
+
+        /** 备份旧的原始 .xprplugin 到 .backups/<id>-<时间戳>.xprplugin（回滚用）。 */
+        private static void BackupPackage(string id, byte[] pkgBytes)
+        {
+            string dir = Path.Combine(RootDir(), ".backups");
+            Directory.CreateDirectory(dir);
+            string baseName = id + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
+            string path = Path.Combine(dir, baseName + ".xprplugin");
+            int n = 1;
+            while (File.Exists(path)) path = Path.Combine(dir, baseName + "-" + (n++) + ".xprplugin");
+            File.WriteAllBytes(path, pkgBytes);
+        }
+
+        /** 发布者公钥指纹（keyId）信任记录：PluginLibrary\.trusted-publishers.txt。 */
+        public static string PublishersFile() { return Path.Combine(RootDir(), ".trusted-publishers.txt"); }
+
+        public static void RememberPublisher(string keyId)
+        {
+            if (string.IsNullOrEmpty(keyId)) return;
+            try
+            {
+                Directory.CreateDirectory(RootDir());
+                if (!IsPublisherTrusted(keyId))
+                    File.AppendAllText(PublishersFile(), keyId + " " + DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") + Environment.NewLine);
+            }
+            catch { }
+        }
+
+        public static bool IsPublisherTrusted(string keyId)
+        {
+            string f = PublishersFile();
+            if (!File.Exists(f) || string.IsNullOrEmpty(keyId)) return false;
+            foreach (string line in File.ReadAllLines(f))
+            {
+                string t = line.Trim();
+                if (t.Length == 0) continue;
+                int sp = t.IndexOf(' ');
+                if ((sp < 0 ? t : t.Substring(0, sp)) == keyId) return true;
+            }
+            return false;
+        }
+
+        /** 回滚：从 .backups 取最新的 <id>-*.xprplugin 重新导入（会再备份当前版），返回还原后的 PackageInfo。 */
+        public static PackageInfo Rollback(string id)
+        {
+            string dir = Path.Combine(RootDir(), ".backups");
+            if (!Directory.Exists(dir)) throw new Exception("没有可回滚的备份：" + id);
+            string[] files = Directory.GetFiles(dir, id + "-*.xprplugin");
+            Array.Sort(files, StringComparer.Ordinal);
+            if (files.Length == 0) throw new Exception("没有可回滚的备份：" + id);
+            string pick = files[files.Length - 1];
+            byte[] bytes = File.ReadAllBytes(pick);
+            PackageInfo info = Import(bytes, true);
+            try { File.Delete(pick); } catch { }
+            return info;
+        }
+
+        /** 库中该插件原始包（<id>.xprplugin）的发布者 keyId；未签名/不存在返回 ""。 */
+        public static string KeyIdOf(string id)
+        {
+            try
+            {
+                string p = PackagePath(id);
+                if (!File.Exists(p)) return "";
+                SigInfo s = XprPackage.VerifySignature(File.ReadAllBytes(p));
+                return s.Signed && s.Valid ? s.KeyId : "";
+            }
+            catch { return ""; }
         }
 
         /** 插件库中保存的原始包路径：<root>\<id>.xprplugin */
@@ -2241,6 +2363,11 @@ namespace TYChatOfficialPlugins
             public string Target = "client";
             public string ZipxFile = "";
             public string ExportFile = "";
+            public string VerifyFile = "";
+            public string Source = "";
+            public bool Check;
+            public string UpdateId = "";
+            public string RollbackId = "";
         }
 
         private const string HelpText =
@@ -2257,6 +2384,11 @@ namespace TYChatOfficialPlugins
             "  /zipx=<文件.zipx>         导入 .zipx 插件集合到插件库（集合内全部插件）\r\n" +
             "  /export=<文件.zipx>       把插件库导出为 .zipx 插件集合\r\n" +
             "  /uninstall                删除可卸载的官方插件（保留 ExPluginManager）\r\n" +
+            "  /verify=<文件>            验证 .xprplugin 的发布者签名（有效退出 0；无效或未签名退出 1）\r\n" +
+            "  /source=<目录|URL>        插件源：目录或 http(s) 基地址（内有 index.json：{\"plugins\":[{\"id\",\"version\",\"file\"}]}）\r\n" +
+            "  /check                    配合 /source：列出可更新插件（结果写入程序目录 officialplugins-result.txt）\r\n" +
+            "  /update=<插件id>          配合 /source：从源更新到最新版（必须签名有效且发布者一致；旧版自动备份）\r\n" +
+            "  /rollback=<插件id>        回滚到插件库 .backups 里的上一版原始包\r\n" +
             "  /help, /?, -h, --help     显示本说明\r\n" +
             "\r\n" +
             "示例：\r\n" +
@@ -2319,6 +2451,12 @@ namespace TYChatOfficialPlugins
                     o.Dir = val;
                     continue;
                 }
+                if (k == "verify") { if (val.Length == 0) throw new ArgumentException("/verify= 需要一个 .xprplugin 文件：/verify=<文件>"); o.VerifyFile = val; continue; }
+                if (k == "source") { if (val.Length == 0) throw new ArgumentException("/source= 需要一个目录或 URL：/source=<目录|URL>"); o.Source = val; continue; }
+                if (k == "check") { o.Check = true; continue; }
+                if (k == "update") { if (val.Length == 0) throw new ArgumentException("/update= 需要一个插件 id：/update=<插件id>"); o.UpdateId = val; continue; }
+                if (k == "rollback") { if (val.Length == 0) throw new ArgumentException("/rollback= 需要一个插件 id：/rollback=<插件id>"); o.RollbackId = val; continue; }
+
                 if (k == "import")
                 {
                     if (val.Length == 0) throw new ArgumentException("/import= 需要一个插件包（.xprplugin / .zipx）或插件安装器 (.exe) 文件：/import=<文件>");
@@ -2385,11 +2523,13 @@ namespace TYChatOfficialPlugins
                 }
 
                 quiet = o.Silent || o.ImportFile.Length > 0 || o.InstallId.Length > 0 ||
-                        o.ZipxFile.Length > 0 || o.ExportFile.Length > 0;
+                        o.ZipxFile.Length > 0 || o.ExportFile.Length > 0 ||
+                        o.VerifyFile.Length > 0 || o.Check || o.UpdateId.Length > 0 || o.RollbackId.Length > 0;
 
                 if (quiet)
                 {
-                    RunSilent(o.Dir, o.Uninstall, o.ImportFile, o.InstallId, o.Target, o.ZipxFile, o.ExportFile);
+                    RunSilent(o.Dir, o.Uninstall, o.ImportFile, o.InstallId, o.Target, o.ZipxFile, o.ExportFile,
+                              o.VerifyFile, o.Source, o.Check, o.UpdateId, o.RollbackId);
                     return;
                 }
 
@@ -2410,9 +2550,162 @@ namespace TYChatOfficialPlugins
             }
         }
 
-        private static void RunSilent(string forcedDir, bool uninstall, string importFile,
-                                      string installId, string target, string zipxFile, string exportFile)
+        private static void WriteResult(string text)
         {
+            try { Console.WriteLine(text); } catch { }
+            try { File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "officialplugins-result.txt"), text, new UTF8Encoding(false)); } catch { }
+        }
+
+        private static void SplitSource(string source, out string indexLoc, out string baseLoc, out bool isUrl)
+        {
+            string s = source.Trim();
+            isUrl = s.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || s.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+            if (isUrl)
+            {
+                if (s.EndsWith("/index.json", StringComparison.OrdinalIgnoreCase)) baseLoc = s.Substring(0, s.Length - "/index.json".Length);
+                else baseLoc = s.TrimEnd('/');
+                indexLoc = baseLoc + "/index.json";
+            }
+            else if (Directory.Exists(s))
+            {
+                baseLoc = Path.GetFullPath(s);
+                indexLoc = Path.Combine(baseLoc, "index.json");
+            }
+            else
+            {
+                indexLoc = Path.GetFullPath(s);
+                baseLoc = Path.GetDirectoryName(indexLoc);
+            }
+        }
+
+        private sealed class SourceEntry
+        {
+            public string Id = "";
+            public string Version = "";
+            public string File = "";
+        }
+
+        private static List<SourceEntry> ReadIndex(string source)
+        {
+            string indexLoc, baseLoc;
+            bool isUrl;
+            SplitSource(source, out indexLoc, out baseLoc, out isUrl);
+            byte[] bytes;
+            if (isUrl)
+            {
+                using (HttpClient c = new HttpClient())
+                {
+                    c.Timeout = TimeSpan.FromSeconds(30);
+                    bytes = c.GetByteArrayAsync(indexLoc).GetAwaiter().GetResult();
+                }
+            }
+            else bytes = File.ReadAllBytes(indexLoc);
+            List<SourceEntry> list = new List<SourceEntry>();
+            using (JsonDocument doc = JsonDocument.Parse(bytes))
+            {
+                JsonElement plugs;
+                if (!doc.RootElement.TryGetProperty("plugins", out plugs) || plugs.ValueKind != JsonValueKind.Array)
+                    throw new Exception("index.json 缺少 plugins 数组");
+                foreach (JsonElement e in plugs.EnumerateArray())
+                {
+                    SourceEntry se = new SourceEntry();
+                    JsonElement v;
+                    if (e.TryGetProperty("id", out v) && v.ValueKind == JsonValueKind.String) se.Id = v.GetString();
+                    if (e.TryGetProperty("version", out v) && v.ValueKind == JsonValueKind.String) se.Version = v.GetString();
+                    if (e.TryGetProperty("file", out v) && v.ValueKind == JsonValueKind.String) se.File = v.GetString();
+                    if (se.Id.Length > 0) list.Add(se);
+                }
+            }
+            return list;
+        }
+
+        private static List<string> SourceCheck(string source)
+        {
+            List<SourceEntry> srcs = ReadIndex(source);
+            List<LibPlugin> lib = PluginLibrary.List();
+            List<string> lines = new List<string>();
+            foreach (SourceEntry e in srcs)
+            {
+                string local = "";
+                foreach (LibPlugin p in lib) if (string.Equals(p.Id, e.Id, StringComparison.OrdinalIgnoreCase)) { local = p.Version; break; }
+                bool upd = local.Length == 0 || !string.Equals(local, e.Version, StringComparison.OrdinalIgnoreCase);
+                lines.Add((upd ? "可更新 " : "已是最新 ") + e.Id + " 本地=" + (local.Length == 0 ? "(未安装)" : local) + " 源=" + e.Version);
+            }
+            if (lines.Count == 0) lines.Add("源里没有插件");
+            return lines;
+        }
+
+        private static PackageInfo SourceUpdate(string id, string source)
+        {
+            List<SourceEntry> srcs = ReadIndex(source);
+            SourceEntry pick = null;
+            foreach (SourceEntry e in srcs) if (string.Equals(e.Id, id, StringComparison.OrdinalIgnoreCase)) pick = e;
+            if (pick == null) throw new Exception("源里没有插件：" + id);
+            if (pick.File.Length == 0) throw new Exception("index.json 里 " + id + " 缺 file");
+            string indexLoc, baseLoc;
+            bool isUrl;
+            SplitSource(source, out indexLoc, out baseLoc, out isUrl);
+            byte[] pkg;
+            if (isUrl)
+            {
+                using (HttpClient c = new HttpClient())
+                {
+                    c.Timeout = TimeSpan.FromSeconds(30);
+                    pkg = c.GetByteArrayAsync(baseLoc.TrimEnd('/') + "/" + pick.File.TrimStart('/')).GetAwaiter().GetResult();
+                }
+            }
+            else pkg = File.ReadAllBytes(Path.Combine(baseLoc, pick.File));
+            SigInfo sig = XprPackage.VerifySignature(pkg);
+            if (!sig.Signed) throw new Exception("内网源更新必须带有效签名（未签名包被拒绝）：" + pick.File);
+            if (!sig.Valid) throw new Exception("签名无效（包可能被篡改）：" + sig.Reason);
+            string oldKey = PluginLibrary.KeyIdOf(pick.Id);
+            if (oldKey.Length > 0 && oldKey != sig.KeyId)
+                throw new Exception("发布者不一致（本地 " + oldKey + "，源 " + sig.KeyId + "）：拒绝更新");
+            PackageInfo local = null;
+            try
+            {
+                string lp = PluginLibrary.PackagePath(pick.Id);
+                if (File.Exists(lp)) local = XprPackage.ReadInfo(File.ReadAllBytes(lp));
+            }
+            catch { }
+            if (local != null && string.Equals(local.Version, pick.Version, StringComparison.OrdinalIgnoreCase))
+                throw new Exception("已是最新版本：" + pick.Id + " " + local.Version);
+            return PluginLibrary.Import(pkg, true);
+        }
+
+        private static void RunSilent(string forcedDir, bool uninstall, string importFile,
+                                      string installId, string target, string zipxFile, string exportFile,
+                                      string verifyFile = "", string source = "", bool check = false,
+                                      string updateId = "", string rollbackId = "")
+        {
+            if (verifyFile.Length > 0)
+            {
+                SigInfo s = XprPackage.VerifySignature(File.ReadAllBytes(verifyFile));
+                if (!s.Signed) { WriteResult("未签名（无法验证发布者）：" + verifyFile); throw new Exception("未签名（无法验证发布者）"); }
+                if (!s.Valid) { WriteResult("签名无效：" + s.Reason); throw new Exception("签名无效：" + s.Reason); }
+                WriteResult("签名有效：Ed25519 发布者 " + s.KeyId);
+                return;
+            }
+            if (check || updateId.Length > 0)
+            {
+                if (source.Length == 0) throw new Exception("/check 或 /update 需要 /source=<目录或 URL>");
+                if (updateId.Length > 0)
+                {
+                    PackageInfo info = SourceUpdate(updateId, source);
+                    WriteResult("已更新 " + info.Id + " -> " + info.Version);
+                    return;
+                }
+                WriteResult(string.Join("\r\n", SourceCheck(source).ToArray()));
+                return;
+            }
+            if (rollbackId.Length > 0)
+            {
+                PackageInfo info = PluginLibrary.Rollback(rollbackId);
+                WriteResult("已回滚 " + info.Id + " -> " + info.Version);
+                return;
+            }
+            if (source.Length > 0 && !check && updateId.Length == 0)
+                throw new Exception("/source= 需要配合 /check 或 /update=<id> 使用");
             if (zipxFile.Length > 0)
             {
                 List<string> errs = new List<string>();

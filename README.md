@@ -66,3 +66,14 @@ pwsh -NoProfile -File scripts/build-installer.ps1 -OfficialPlugins   # 单独构
 ## License
 
 GPL-3.0-or-later，详见 [LICENSE](LICENSE)。
+
+## 发布者签名、插件源与回滚（§3.5）
+
+- `/verify=<文件.xprplugin>`：校验发布者签名（Ed25519）——有效退出 0；无效/未签名退出 1；结果写入程序目录 `officialplugins-result.txt`。
+- 导入时验签：带 `XSIG` 签名且验签失败的包直接拒绝；结构篡改（payload/清单/CRC）由包结构校验拒绝；未签名旧包仍可导入（兼容）。
+- 发布者信任：有效签名包的发布者公钥指纹（keyId）记入 `PluginLibrary\.trusted-publishers.txt`。
+- `/source=<目录|URL> /check`：读取源里的 `index.json`（`{"plugins":[{"id","version","file"}]}`），列出可更新插件（本地库 vs 源版本）。
+- `/update=<id> /source=<源>`：取源中的包，必须**签名有效**且与本地已装包发布者 keyId 一致（不一致拒绝），覆盖前自动备份旧包到 `PluginLibrary\.backups\<id>-<时间戳>.xprplugin`。
+- `/rollback=<id>`：用 `.backups` 里最新的 `<id>-*.xprplugin` 还原上一版（还原后再备份当前版）。
+- 源 URL 支持 http/https（内网不强制 TLS；签名校验兜底）；本地目录源直接读。
+- 局限：客户端（C++）目前不验签、也没有「信任发布者」UI；以上验签/信任/源/更新/回滚仅在官方插件安装管理器（CLI）实现；新 .NET 10 安装器 exe 不在「导入插件安装器 .exe」识别范围内（见上）。

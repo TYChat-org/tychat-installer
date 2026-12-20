@@ -54,6 +54,9 @@ namespace TYChatHubSetup
 
             try
             {
+                // app.manifest 是 asInvoker：目标目录在系统位置（或未指定 /DIR= 时默认 TYChat 目录）才触发 UAC
+                bool needAdmin = string.IsNullOrEmpty(forcedDir) || TYChatElevation.Elevation.PathNeedsAdmin(forcedDir);
+                if (TYChatElevation.Elevation.EnsureElevatedIfNeeded(needAdmin, args)) return;
                 if (uninstall)
                 {
                     HubUninstaller.Run(silent, forcedDir);

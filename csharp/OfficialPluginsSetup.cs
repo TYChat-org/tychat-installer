@@ -2442,6 +2442,7 @@ namespace TYChatOfficialPlugins
                 string k = key.TrimStart('-', '/').ToLowerInvariant();
 
                 if (k == "s" || k == "silent") { o.Silent = true; continue; }
+                if (k == "elevated") { continue; } // 内部参数：已通过 UAC 以管理员重启
                 if (k == "uninstall") { o.Uninstall = true; continue; }
                 if (k == "help" || k == "h" || k == "?") { o.Help = true; continue; }
 
@@ -2525,6 +2526,28 @@ namespace TYChatOfficialPlugins
                 quiet = o.Silent || o.ImportFile.Length > 0 || o.InstallId.Length > 0 ||
                         o.ZipxFile.Length > 0 || o.ExportFile.Length > 0 ||
                         o.VerifyFile.Length > 0 || o.Check || o.UpdateId.Length > 0 || o.RollbackId.Length > 0;
+
+                // app.manifest 是 asInvoker：只有要写入的目标（插件库 / 安装目录 / TYChat 目录）在系统位置时才触发 UAC。
+                // /verify 与 /check 只读，不触发提权。
+                bool writes = o.ImportFile.Length > 0 || o.InstallId.Length > 0 || o.ZipxFile.Length > 0 ||
+                              o.ExportFile.Length > 0 || o.Uninstall || o.UpdateId.Length > 0 ||
+                              o.RollbackId.Length > 0 || !quiet;
+                bool needAdmin = false;
+                if (writes)
+                {
+                    needAdmin = TYChatElevation.Elevation.PathNeedsAdmin(PluginLibrary.RootDir());
+                    if (o.Dir.Length > 0) needAdmin |= TYChatElevation.Elevation.PathNeedsAdmin(o.Dir);
+                    if (o.InstallId.Length > 0 || o.Uninstall || !quiet)
+                    {
+                        try
+                        {
+                            string loc = AppLocator.IsValidAppDir(o.Dir) ? o.Dir : AppLocator.Locate();
+                            if (loc != null) needAdmin |= TYChatElevation.Elevation.PathNeedsAdmin(loc);
+                        }
+                        catch { }
+                    }
+                }
+                if (TYChatElevation.Elevation.EnsureElevatedIfNeeded(needAdmin, args)) return;
 
                 if (quiet)
                 {

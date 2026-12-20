@@ -16,6 +16,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="TYChatSetup.cs" />
+    <Compile Include="Elevation.cs" />
     <EmbeddedResource Include="$(PayloadZip)" LogicalName="$(PayloadName)" Condition="'$(PayloadZip)' != '' and Exists('$(PayloadZip)')" />
   </ItemGroup>
 </Project>

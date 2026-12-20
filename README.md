@@ -77,3 +77,13 @@ GPL-3.0-or-later，详见 [LICENSE](LICENSE)。
 - `/rollback=<id>`：用 `.backups` 里最新的 `<id>-*.xprplugin` 还原上一版（还原后再备份当前版）。
 - 源 URL 支持 http/https（内网不强制 TLS；签名校验兜底）；本地目录源直接读。
 - 局限：客户端（C++）目前不验签、也没有「信任发布者」UI；以上验签/信任/源/更新/回滚仅在官方插件安装管理器（CLI）实现；新 .NET 10 安装器 exe 不在「导入插件安装器 .exe」识别范围内（见上）。
+
+## UAC 与 asInvoker（2026-12-20）
+
+- `csharp/app.manifest` 现为 `asInvoker`：启动安装器不再默认弹 UAC。
+- 真正需要管理员时才自动提权（`csharp/Elevation.cs`）：`Process.Start` + `Verb=runas` 以原参数重新启动自身（追加内部 `--elevated`），触发 UAC，当前实例退出；已带 `--elevated` 仍非管理员 → 报错（防无限循环）；用户取消 UAC → 报错（静默时写 `*-error.log`，退出码 1）。
+- 需要管理员的判定：
+  - `TYChatSetup` / `Uninstall.exe`：安装/卸载会写 `Program Files`、`HKLM` 卸载项、公共桌面与 LocalMachine 证书存储，**总是需要管理员**；
+  - `HubSetup`：未给 `/DIR=`（默认 TYChat 安装目录）或 `/DIR=` 位于 `Program Files*` / `ProgramData` / `Windows` 时需要；
+  - `OfficialPluginsSetup`：写入目标（`PluginLibrary`、`/DIR=`、`/install=` 目标 TYChat 目录）位于系统位置时需要；`/verify`、`/check` 只读，不触发提权；装到用户可写目录（如 `/DIR=D:\\...`）时不弹 UAC。
+- `--elevated` 是内部参数，官方安装管理器在解析参数时忽略。

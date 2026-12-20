@@ -87,6 +87,8 @@ namespace TYChatSetup
 
             try
             {
+                // app.manifest 是 asInvoker：安装/卸载会写 Program Files、HKLM 与公共桌面，需要管理员时自行触发 UAC
+                if (TYChatElevation.Elevation.EnsureElevatedIfNeeded(true, args)) return;
                 if (uninstall)
                 {
                     Uninstaller.Run(silent);

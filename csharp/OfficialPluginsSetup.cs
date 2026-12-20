@@ -1624,6 +1624,7 @@ namespace TYChatOfficialPlugins
         private Button m_browseBtn;
         private Button m_exitBtn;
         private ListView m_libList;
+        private Button m_sourceBtn, m_checkBtn, m_updateBtn, m_rollbackBtn;
         private Button m_importPkgBtn;
         private Button m_importZipxBtn;
         private Button m_exportZipxBtn;
@@ -1783,6 +1784,34 @@ namespace TYChatOfficialPlugins
             m_removeLibBtn.Width = 96;
             m_removeLibBtn.Click += OnRemoveFromLibrary;
             Controls.Add(m_removeLibBtn);
+
+            m_sourceBtn = new Button();
+            m_sourceBtn.Text = "插件源…";
+            m_sourceBtn.Location = new Point(350, 526);
+            m_sourceBtn.Width = 80;
+            m_sourceBtn.Click += OnSetSource;
+            Controls.Add(m_sourceBtn);
+
+            m_checkBtn = new Button();
+            m_checkBtn.Text = "检查更新";
+            m_checkBtn.Location = new Point(436, 526);
+            m_checkBtn.Width = 86;
+            m_checkBtn.Click += OnCheckUpdates;
+            Controls.Add(m_checkBtn);
+
+            m_updateBtn = new Button();
+            m_updateBtn.Text = "更新选中";
+            m_updateBtn.Location = new Point(528, 526);
+            m_updateBtn.Width = 86;
+            m_updateBtn.Click += OnUpdateSelected;
+            Controls.Add(m_updateBtn);
+
+            m_rollbackBtn = new Button();
+            m_rollbackBtn.Text = "回滚选中";
+            m_rollbackBtn.Location = new Point(620, 526);
+            m_rollbackBtn.Width = 86;
+            m_rollbackBtn.Click += OnRollbackSelected;
+            Controls.Add(m_rollbackBtn);
 
             Load += OnLoad;
         }
@@ -2037,6 +2066,130 @@ namespace TYChatOfficialPlugins
             m_toClientBtn.Enabled = p != null && p.Kind != "server";
             m_toServerBtn.Enabled = p != null && p.Kind == "server";
             m_removeLibBtn.Enabled = p != null;
+            m_updateBtn.Enabled = p != null;
+            m_rollbackBtn.Enabled = p != null;
+        }
+
+        // ---- 插件源 / 检查更新 / 更新 / 回滚（§3.5，图形入口） ----
+
+        private string SourceFile() { return Path.Combine(PluginLibrary.RootDir(), ".source.txt"); }
+
+        private string LoadSource()
+        {
+            try { if (File.Exists(SourceFile())) return File.ReadAllText(SourceFile(), Encoding.UTF8).Trim(); } catch { }
+            return "";
+        }
+
+        private void OnSetSource(object sender, EventArgs e)
+        {
+            using (Form dlg = new Form())
+            {
+                dlg.Text = "插件源";
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.MinimizeBox = false;
+                dlg.MaximizeBox = false;
+                dlg.ClientSize = new Size(540, 130);
+                Label lbl = new Label();
+                lbl.Text = "插件源：本地目录或 http(s) 基地址（目录内需有 index.json）";
+                lbl.Location = new Point(12, 12);
+                lbl.AutoSize = true;
+                dlg.Controls.Add(lbl);
+                TextBox box = new TextBox();
+                box.Location = new Point(12, 40);
+                box.Width = 516;
+                box.Text = LoadSource();
+                dlg.Controls.Add(box);
+                Button ok = new Button();
+                ok.Text = "保存";
+                ok.Location = new Point(356, 86);
+                ok.DialogResult = DialogResult.OK;
+                dlg.Controls.Add(ok);
+                Button cancel = new Button();
+                cancel.Text = "取消";
+                cancel.Location = new Point(440, 86);
+                cancel.DialogResult = DialogResult.Cancel;
+                dlg.Controls.Add(cancel);
+                dlg.AcceptButton = ok;
+                dlg.CancelButton = cancel;
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                try
+                {
+                    Directory.CreateDirectory(PluginLibrary.RootDir());
+                    File.WriteAllText(SourceFile(), box.Text.Trim(), new UTF8Encoding(false));
+                    m_hint.Text = "已保存插件源：" + box.Text.Trim();
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(this, "保存插件源失败：\r\n" + ex.Message, "插件源",
+                        MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+            }
+        }
+
+        private void OnCheckUpdates(object sender, EventArgs e)
+        {
+            string source = LoadSource();
+            if (source.Length == 0)
+            {
+                MessageBox.Show(this, "请先点「插件源…」设置插件源（含 index.json 的目录或 http 基地址）。",
+                    "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            try
+            {
+                string text = string.Join("\r\n", Program.SourceCheck(source).ToArray());
+                MessageBox.Show(this, text, "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "检查更新失败：\r\n" + ex.Message, "检查更新",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private void OnUpdateSelected(object sender, EventArgs e)
+        {
+            LibPlugin p = CurrentLib();
+            if (p == null) return;
+            string source = LoadSource();
+            if (source.Length == 0)
+            {
+                MessageBox.Show(this, "请先点「插件源…」设置插件源。", "更新插件",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            try
+            {
+                PackageInfo info = Program.SourceUpdate(p.Id, source);
+                RefreshLibrary();
+                MessageBox.Show(this, "已更新 " + info.Id + " → " + info.Version +
+                    "\r\n旧版本已备份到 .backups，可用「回滚选中」还原。", "更新插件",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "更新失败：\r\n" + ex.Message, "更新插件",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private void OnRollbackSelected(object sender, EventArgs e)
+        {
+            LibPlugin p = CurrentLib();
+            if (p == null) return;
+            try
+            {
+                PackageInfo info = PluginLibrary.Rollback(p.Id);
+                RefreshLibrary();
+                MessageBox.Show(this, "已回滚 " + info.Id + " → " + info.Version, "回滚",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "回滚失败：\r\n" + ex.Message, "回滚",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
 
         private void OnImportThirdParty(object sender, EventArgs e)
@@ -2642,7 +2795,7 @@ namespace TYChatOfficialPlugins
             return list;
         }
 
-        private static List<string> SourceCheck(string source)
+        internal static List<string> SourceCheck(string source)
         {
             List<SourceEntry> srcs = ReadIndex(source);
             List<LibPlugin> lib = PluginLibrary.List();
@@ -2658,7 +2811,7 @@ namespace TYChatOfficialPlugins
             return lines;
         }
 
-        private static PackageInfo SourceUpdate(string id, string source)
+        internal static PackageInfo SourceUpdate(string id, string source)
         {
             List<SourceEntry> srcs = ReadIndex(source);
             SourceEntry pick = null;

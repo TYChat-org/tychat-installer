@@ -77,7 +77,7 @@ GPL-3.0-or-later，详见 [LICENSE](LICENSE)。
 - `/rollback=<id>`：用 `.backups` 里最新的 `<id>-*.xprplugin` 还原上一版（还原后再备份当前版）。
 - 源 URL 支持 http/https（内网不强制 TLS；签名校验兜底）；本地目录源直接读。
 - 图形界面（官方插件安装管理器 `MainForm`）：底部新增「插件源…」「检查更新」「更新选中」「回滚选中」四个按钮——插件源保存在 `PluginLibrary\.source.txt`（一行：本地目录或 http(s) 基地址）；「更新选中」调用与 CLI `/update` 相同的逻辑（验签、发布者一致校验、旧包备份）。
-- 局限：客户端（C++）目前不验签、也没有「信任发布者」UI（客户端自身没有 `.xprplugin` 导入入口，`PluginLibrary` 的导入由官方插件安装管理器完成并已验签）；新 .NET 10 安装器 exe 不在「导入插件安装器 .exe」识别范围内（见上）。
+- 客户端（C++）侧已补：`PluginPackage` 验签（Ed25519）、`flags` bit1 加密包解密、插件管理面板「安装插件包…」（签名无效拒绝 / 未签名警告 / 信任此发布者并安装 / 仅本次安装）与「发布者信任…」管理 UI。新 .NET 10 安装器 exe 不在「导入插件安装器 .exe」识别范围内（见上）。
 
 ## UAC 与 asInvoker（2026-12-20）
 

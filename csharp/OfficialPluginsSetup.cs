@@ -957,6 +957,56 @@ namespace TYChatOfficialPlugins
         // .NET 10 已移除 ReflectionOnlyLoad（.NET Framework 专用）。
         // 改为用 System.Reflection.Metadata 只读 PE 元数据里的嵌入资源：不加载程序集，也不执行代码。
         /**
+         * 自包含单文件（.NET bundle）识别：扫描 exe 中内嵌的托管 PE（MZ → PE 头 → 节表大小 → ReadEmbeddedResources），
+         * 找含 .xprplugin / zip 载荷资源的那个（即单文件内嵌的 *Setup.dll）。bundle 不压缩时字节原样。
+         * 只读 PE 元数据，不加载程序集、不执行代码。
+         */
+        private static Dictionary<string, byte[]> ReadEmbeddedManagedResources(byte[] raw)
+        {
+            int tried = 0;
+            for (int pos = 0; pos + 64 < raw.Length; pos++)
+            {
+                if (raw[pos] != 0x4D || raw[pos + 1] != 0x5A) continue;
+                int lfanew = BitConverter.ToInt32(raw, pos + 0x3C);
+                if (lfanew < 0x40) continue;
+                long p64 = (long)pos + lfanew;
+                if (p64 + 24 > raw.Length) continue;
+                int p = (int)p64;
+                if (raw[p] != 'P' || raw[p + 1] != 'E' || raw[p + 2] != 0 || raw[p + 3] != 0) continue;
+                int nsec = BitConverter.ToUInt16(raw, p + 6);
+                int optSize = BitConverter.ToUInt16(raw, p + 20);
+                if (nsec <= 0 || nsec > 96) continue;
+                long secStart = p64 + 24 + optSize;
+                if (secStart + nsec * 40L > raw.Length) continue;
+                long end = 0;
+                for (int i = 0; i < nsec; i++)
+                {
+                    int sh = (int)(secStart + i * 40L);
+                    int rawPtr = BitConverter.ToInt32(raw, sh + 20);
+                    int rawSize = BitConverter.ToInt32(raw, sh + 16);
+                    if (rawPtr < 0 || rawSize <= 0) continue;
+                    long e = (long)rawPtr + rawSize;
+                    if (e > end) end = e;
+                }
+                if (end <= 0 || end > MaxInstallerFileBytes || pos + end > raw.Length) continue;
+                if (++tried > 64) break;
+                byte[] slice = new byte[(int)end];
+                Array.Copy(raw, pos, slice, 0, (int)end);
+                Dictionary<string, byte[]> res;
+                try { res = ReadEmbeddedResources(slice); } catch { res = null; }
+                pos += (int)end - 1; // 跳过该内嵌 PE 内部，避免在其里继续找 MZ
+                if (res == null || res.Count == 0) continue;
+                bool hasPayload = false;
+                foreach (KeyValuePair<string, byte[]> kv in res)
+                {
+                    if (XprPackage.HasXprMagic(kv.Value) || XprPackage.HasZipMagic(kv.Value)) { hasPayload = true; break; }
+                }
+                if (hasPayload) return res;
+            }
+            return null;
+        }
+
+        /**
          * 伴生程序集定位：.NET 10 apphost exe 内嵌其主程序集 dll 名（如 TYChatSetup.dll / HubSetup.dll）；
          * 在同目录找该 dll（只读 PE 元数据取其嵌入资源）。找不到时回退同名 .dll。
          */
@@ -1131,7 +1181,13 @@ namespace TYChatOfficialPlugins
                 resources = ReadCompanionResources(exePath, raw);
                 if (resources == null || resources.Count == 0)
                 {
-                    errors.Add("不是可识别的插件安装器（PE 中没有 .NET 元数据，且同目录未找到带内嵌插件包的伴生 *Setup.dll；.NET 10 单文件发布暂不支持识别）");
+                    // 自包含单文件（.NET bundle）：payload 在 bundle 内嵌的 *Setup.dll 托管资源里
+                    // （bundle 未压缩；只读内嵌 PE 元数据，不加载、不执行）
+                    resources = ReadEmbeddedManagedResources(raw);
+                }
+                if (resources == null || resources.Count == 0)
+                {
+                    errors.Add("不是可识别的插件安装器（PE 中没有 .NET 元数据；同目录无伴生 *Setup.dll；单文件 bundle 中也未找到内嵌插件包）");
                     return packages;
                 }
             }

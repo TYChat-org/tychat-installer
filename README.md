@@ -1,8 +1,8 @@
 # tychat-installer
 
-TYChat 安装器源码集合：C# / .NET 10 WinForms 安装器（SDK 风格 `.csproj`，用 `dotnet publish` 以**框架依赖**方式发布：产物为 exe + 同目录的 dll/runtimeconfig/deps；目标机需安装 .NET 10 Desktop Runtime；不依赖 NSIS / Inno）。
+TYChat 安装器源码集合：C# / .NET 10 WinForms 安装器（SDK 风格 `.csproj`，用 `dotnet publish` 以**自包含单文件**方式发布：`-r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true`——产物为单个 exe（约 100–140 MB），目标机无需安装 .NET 10 Desktop Runtime；不依赖 NSIS / Inno。2026-12-21 起切换；框架依赖多文件布局仍可兼容识别）。
 
-> 说明（2026-12-21 更新）：`api.nuget.org` 现可达（实测 HTTP 200）；当前 `build-installer.ps1` 仍用**框架依赖多文件**发布（目标机需 .NET 10 Desktop Runtime）。自包含单文件（`-r win-x64 --self-contained true -p:PublishSingleFile=true`）暂未启用——单文件发布后安装器 exe 的 payload 在 bundle 内，`/import`/`/probe` 的安装器识别需另行解析 bundle，且体积更大。
+> 说明（2026-12-21 更新）：`api.nuget.org` 可达（实测 HTTP 200），`build-installer.ps1` 已切**自包含单文件**（不启用 `EnableCompressionInSingleFile`——压缩 bundle 内文件是压缩流，`/import`/`/probe` 无法扫描识别；未压缩时单文件内嵌的 `*Setup.dll` 可被扫描识别）。`IncludeNativeLibrariesForSelfExtract=true` 会在首次运行时把 native 库解压到 `%TEMP%\.net\...`；若 `%TEMP%` 只读可设 `DOTNET_BUNDLE_EXTRACT_BASE_DIR` 指定解压目录。
 
 ## 目录
 
@@ -60,7 +60,8 @@ pwsh -NoProfile -File scripts/build-installer.ps1 -OfficialPlugins   # 单独构
 - 入口：GUI 的「导入插件包 / 安装器…」、静默 `/import=<文件>` 与只读 `/probe=<文件>` 按**文件内容**分派；`.exe` 支持两种形式：
   - 带 **PE 内嵌 Manifest 资源的 .NET 程序集**（旧 .NET Framework 安装器）；
   - **.NET 10 框架依赖安装器 exe（apphost）+ 同目录伴生 `*Setup.dll`**：apphost 内嵌主程序集 dll 名（`TYChatSetup.dll` / `HubSetup.dll` / `OfficialPluginsSetup.dll`），安装管理器按该名称在同目录找到伴生 dll 并只读其 PE 元数据嵌入资源（不加载程序集、不执行代码；找不到时回退同名 `.dll`）。实测：`TYChat-Setup-0.1.0.exe` → ExPluginManager 1.0.0（源 `TYCHAT_PAYLOAD`）；`TYChat-Hub-Setup.exe` → hub 0.1.0（源 `TYCHAT_HUB_PAYLOAD`）；`TYChat-OfficialPlugins-Setup.exe` → hub + ExPluginManager；非安装器 `TYChat-backend.exe` 返回未识别。
-  - **已知限制**：.NET 10 **单文件**发布（bundle）的 payload 在单文件包内，`/import`/`/probe` 暂不能识别；当前发布为框架依赖多文件，不受影响。
+  - **自包含单文件安装器 exe（.NET bundle，未压缩）**：payload 在单文件内嵌的 `*Setup.dll` 托管资源里；安装管理器扫描 exe 内嵌的托管 PE（MZ → PE 头 → 节表大小 → `ReadEmbeddedResources`），找含 `.xprplugin`/zip 载荷的资源即识别（只读 PE 元数据，不加载程序集、不执行代码）。2026-12-21 实测（单文件产物、dist 无任何伴随 dll）：`TYChat-OfficialPlugins-Setup.exe`（135.9 MB）→ hub 0.1.0 + ExPluginManager 1.0.0；`TYChat-Hub-Setup.exe`（136.0 MB）→ hub 0.1.0；`TYChat-Setup-0.1.0.exe`（116.8 MB）→ ExPluginManager 1.0.0；非安装器 `TYChat-backend.exe` → 0 个/未识别（rc=1）。
+  - **已知限制**：.NET 10 **压缩单文件**（`EnableCompressionInSingleFile=true`）bundle 内文件是压缩流，`/import`/`/probe` 暂不能识别（`build-installer.ps1` 不启用压缩）；框架依赖多文件（伴生 `*Setup.dll`）保持兼容。
 - 内嵌 `.xprplugin`：读 manifest 资源，按 `XPRPLUG\0` 魔数识别（资源名不限，建议 `TYCHAT_PLUGIN_<id>`），再走完整 `XprPackage` 校验后导入插件库。
 - 旧式 zip 载荷：资源为 zip 时把其中插件目录转换为 `.xprplugin`（加密 payload）再导入：zip 根目录含清单（如 `TYCHAT_HUB_PAYLOAD`），或 zip 内 `ExPlugin/<id>/`、`ExPlugin/hub/ServerExPlugin/<id>/` 含清单（如 `TYCHAT_PAYLOAD`，允许带前导路径前缀）。
 - **不执行**被识别的 exe；只读资源。读取上限：exe ≤ 512 MiB、资源 ≤ 256 MiB、资源数 ≤ 64；内嵌包仍受 `.xprplugin` 全部输入上限约束。
@@ -81,7 +82,7 @@ GPL-3.0-or-later，详见 [LICENSE](LICENSE)。
 - `/rollback=<id>`：用 `.backups` 里最新的 `<id>-*.xprplugin` 还原上一版（还原后再备份当前版）。
 - 源 URL 支持 http/https（内网不强制 TLS；签名校验兜底）；本地目录源直接读。
 - 图形界面（官方插件安装管理器 `MainForm`）：底部新增「插件源…」「检查更新」「更新选中」「回滚选中」四个按钮——插件源保存在 `PluginLibrary\.source.txt`（一行：本地目录或 http(s) 基地址）；「更新选中」调用与 CLI `/update` 相同的逻辑（验签、发布者一致校验、旧包备份）。
-- 客户端（C++）侧已补：`PluginPackage` 验签（Ed25519）、`flags` bit1 加密包解密、插件管理面板「安装插件包…」（签名无效拒绝 / 未签名警告 / 信任此发布者并安装 / 仅本次安装）与「发布者信任…」管理 UI。.NET 10 框架依赖安装器 exe 已支持作插件安装器识别（伴生 `*Setup.dll`，`/probe=<文件>` 只读验证）；单文件发布暂不支持（见上）。
+- 客户端（C++）侧已补：`PluginPackage` 验签（Ed25519）、`flags` bit1 加密包解密、插件管理面板「安装插件包…」（签名无效拒绝 / 未签名警告 / 信任此发布者并安装 / 仅本次安装）与「发布者信任…」管理 UI。.NET 10 安装器 exe 已支持作插件安装器识别：框架依赖多文件读伴生 `*Setup.dll`，自包含单文件（未压缩 bundle）扫描内嵌托管 PE（`/probe=<文件>` 只读验证）；压缩单文件暂不支持（见上）。
 
 ## UAC 与 asInvoker（2026-12-20）
 

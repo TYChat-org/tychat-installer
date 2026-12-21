@@ -954,10 +954,10 @@ namespace TYChatOfficialPlugins
         private const long MaxInstallerFileBytes = 512L * 1024 * 1024;
         private const int MaxResourceCount = 64;
         private const long MaxResourceBytes = 256L * 1024 * 1024;
-        // .NET 10 已移除 ReflectionOnlyLoad（.NET Framework 专用）。
+        // .NET（Core）已移除 ReflectionOnlyLoad（.NET Framework 专用）。
         // 改为用 System.Reflection.Metadata 只读 PE 元数据里的嵌入资源：不加载程序集，也不执行代码。
         /**
-         * 自包含单文件（.NET bundle）识别：扫描 exe 中内嵌的托管 PE（MZ → PE 头 → 节表大小 → ReadEmbeddedResources），
+         * 单文件（.NET bundle：自包含或框架依赖）识别：扫描 exe 中内嵌的托管 PE（MZ → PE 头 → 节表大小 → ReadEmbeddedResources），
          * 找含 .xprplugin / zip 载荷资源的那个（即单文件内嵌的 *Setup.dll）。bundle 不压缩时字节原样。
          * 只读 PE 元数据，不加载程序集、不执行代码。
          */
@@ -1007,7 +1007,7 @@ namespace TYChatOfficialPlugins
         }
 
         /**
-         * 伴生程序集定位：.NET 10 apphost exe 内嵌其主程序集 dll 名（如 TYChatSetup.dll / HubSetup.dll）；
+         * 伴生程序集定位：.NET（Core）apphost exe（.NET 8 / .NET 10 实测）内嵌其主程序集 dll 名（如 TYChatSetup.dll / HubSetup.dll）；
          * 在同目录找该 dll（只读 PE 元数据取其嵌入资源）。找不到时回退同名 .dll。
          */
         private static Dictionary<string, byte[]> ReadCompanionResources(string exePath, byte[] exeRaw)
@@ -1176,7 +1176,7 @@ namespace TYChatOfficialPlugins
             }
             if (resources == null || resources.Count == 0)
             {
-                // .NET 10 安装器：exe 是 apphost（无托管元数据），payload 嵌在同目录伴生的 *Setup.dll 里
+                // .NET（Core）安装器（.NET 8 / .NET 10）：exe 是 apphost（无托管元数据），payload 嵌在同目录伴生的 *Setup.dll 里
                 // （exe 内嵌其主程序集 dll 名；只读 PE 元数据，不加载程序集、不执行代码）
                 resources = ReadCompanionResources(exePath, raw);
                 if (resources == null || resources.Count == 0)
@@ -2697,7 +2697,7 @@ namespace TYChatOfficialPlugins
             "说明：\r\n" +
             "  - 插件库位置：<本程序所在目录>\\PluginLibrary\\\r\n" +
             "  - 官方插件：hub（服务端）、ExPluginManager（插件管理，随客户端自带）\r\n" +
-            "  - 插件安装器（.exe）：.NET 程序集，或 .NET 10 apphost + 同目录伴生 *Setup.dll；只读内嵌的 .xprplugin 或可转换的旧式 zip 载荷，不运行该 exe\r\n" +
+            "  - 插件安装器（.exe）：.NET 程序集；.NET（Core）安装器（.NET 8 / 10）的 apphost + 同目录伴生 *Setup.dll，或单文件 bundle 内嵌托管 PE；只读内嵌的 .xprplugin 或可转换的旧式 zip 载荷，不运行该 exe\r\n" +
             "  - 覆盖安装前请先退出 TYChat / 停止 Hub；运行中会拒绝覆盖\r\n" +
             "  - 客户端插件装到 <安装目录>\\ExPlugin\\<id>\\；\r\n" +
             "    服务端插件装到 <安装目录>\\ExPlugin\\hub\\ServerExPlugin\\<id>\\\r\n" +

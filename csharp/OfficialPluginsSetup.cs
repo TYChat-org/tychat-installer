@@ -956,6 +956,72 @@ namespace TYChatOfficialPlugins
         private const long MaxResourceBytes = 256L * 1024 * 1024;
         // .NET 10 已移除 ReflectionOnlyLoad（.NET Framework 专用）。
         // 改为用 System.Reflection.Metadata 只读 PE 元数据里的嵌入资源：不加载程序集，也不执行代码。
+        /**
+         * 伴生程序集定位：.NET 10 apphost exe 内嵌其主程序集 dll 名（如 TYChatSetup.dll / HubSetup.dll）；
+         * 在同目录找该 dll（只读 PE 元数据取其嵌入资源）。找不到时回退同名 .dll。
+         */
+        private static Dictionary<string, byte[]> ReadCompanionResources(string exePath, byte[] exeRaw)
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(Path.GetFullPath(exePath));
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return null;
+                var tried = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                int scanned = 0;
+                // 从 apphost 字节里提取 ASCII 的 *.dll 名字（跳过系统 dll：同目录不存在自然过滤）
+                for (int i = 0; i + 4 <= exeRaw.Length; i++)
+                {
+                    if (exeRaw[i] != '.') continue;
+                    if (i + 4 > exeRaw.Length || exeRaw[i + 1] != (byte)'d' || exeRaw[i + 2] != (byte)'l' || exeRaw[i + 3] != (byte)'l')
+                        continue;
+                    int s = i - 1;
+                    while (s >= 0 && IsDllNameChar(exeRaw[s])) s--;
+                    s++;
+                    if (i + 4 - s < 5 || i + 4 - s > 80) continue;
+                    string name = System.Text.Encoding.ASCII.GetString(exeRaw, s, i + 4 - s);
+                    if (!tried.Add(name)) continue;
+                    string candidate = Path.Combine(dir, name);
+                    if (!File.Exists(candidate)) continue;
+                    if (++scanned > 12) break;
+                    var fi = new FileInfo(candidate);
+                    if (fi.Length <= 0 || fi.Length > MaxInstallerFileBytes) continue;
+                    byte[] dllRaw = File.ReadAllBytes(candidate);
+                    Dictionary<string, byte[]> res = ReadEmbeddedResources(dllRaw);
+                    if (res != null && res.Count > 0)
+                    {
+                        bool hasPayload = false;
+                        foreach (KeyValuePair<string, byte[]> kv in res)
+                        {
+                            if (XprPackage.HasXprMagic(kv.Value) || XprPackage.HasZipMagic(kv.Value)) { hasPayload = true; break; }
+                        }
+                        if (hasPayload) return res;
+                    }
+                }
+                // 回退：同名 .dll
+                string same = Path.ChangeExtension(Path.GetFullPath(exePath), ".dll");
+                if (File.Exists(same) && !tried.Contains(Path.GetFileName(same)))
+                {
+                    var fi = new FileInfo(same);
+                    if (fi.Length > 0 && fi.Length <= MaxInstallerFileBytes)
+                    {
+                        Dictionary<string, byte[]> res = ReadEmbeddedResources(File.ReadAllBytes(same));
+                        if (res != null && res.Count > 0) return res;
+                    }
+                }
+            }
+            catch
+            {
+                // 伴生识别失败按「未识别」处理
+            }
+            return null;
+        }
+
+        private static bool IsDllNameChar(byte b)
+        {
+            return (b >= (byte)'a' && b <= (byte)'z') || (b >= (byte)'A' && b <= (byte)'Z')
+                || (b >= (byte)'0' && b <= (byte)'9') || b == (byte)'_' || b == (byte)'-' || b == (byte)'.';
+        }
+
         private static Dictionary<string, byte[]> ReadEmbeddedResources(byte[] raw)
         {
             using (var pe = new System.Reflection.PortableExecutable.PEReader(new MemoryStream(raw)))
@@ -1058,10 +1124,16 @@ namespace TYChatOfficialPlugins
                 errors.Add("不是可识别的插件安装器（读取内嵌资源失败）：" + ex.Message);
                 return packages;
             }
-            if (resources == null)
+            if (resources == null || resources.Count == 0)
             {
-                errors.Add("不是可识别的插件安装器（PE 中没有 .NET 元数据）");
-                return packages;
+                // .NET 10 安装器：exe 是 apphost（无托管元数据），payload 嵌在同目录伴生的 *Setup.dll 里
+                // （exe 内嵌其主程序集 dll 名；只读 PE 元数据，不加载程序集、不执行代码）
+                resources = ReadCompanionResources(exePath, raw);
+                if (resources == null || resources.Count == 0)
+                {
+                    errors.Add("不是可识别的插件安装器（PE 中没有 .NET 元数据，且同目录未找到带内嵌插件包的伴生 *Setup.dll；.NET 10 单文件发布暂不支持识别）");
+                    return packages;
+                }
             }
             if (resources.Count > MaxResourceCount)
             {
@@ -2517,6 +2589,7 @@ namespace TYChatOfficialPlugins
             public string ZipxFile = "";
             public string ExportFile = "";
             public string VerifyFile = "";
+            public string ProbeFile = "";
             public string Source = "";
             public bool Check;
             public string UpdateId = "";
@@ -2538,6 +2611,7 @@ namespace TYChatOfficialPlugins
             "  /export=<文件.zipx>       把插件库导出为 .zipx 插件集合\r\n" +
             "  /uninstall                删除可卸载的官方插件（保留 ExPluginManager）\r\n" +
             "  /verify=<文件>            验证 .xprplugin 的发布者签名（有效退出 0；无效或未签名退出 1）\r\n" +
+            "  /probe=<文件>             只读识别插件安装器（.exe）内嵌的插件包（不导入、不修改任何文件；结果写 officialplugins-result.txt）\r\n" +
             "  /source=<目录|URL>        插件源：目录或 http(s) 基地址（内有 index.json：{\"plugins\":[{\"id\",\"version\",\"file\"}]}）\r\n" +
             "  /check                    配合 /source：列出可更新插件（结果写入程序目录 officialplugins-result.txt）\r\n" +
             "  /update=<插件id>          配合 /source：从源更新到最新版（必须签名有效且发布者一致；旧版自动备份）\r\n" +
@@ -2567,7 +2641,7 @@ namespace TYChatOfficialPlugins
             "说明：\r\n" +
             "  - 插件库位置：<本程序所在目录>\\PluginLibrary\\\r\n" +
             "  - 官方插件：hub（服务端）、ExPluginManager（插件管理，随客户端自带）\r\n" +
-            "  - 插件安装器（.exe）：.NET 程序集；只读内嵌的 .xprplugin 或可转换的旧式 zip 载荷，不运行该 exe\r\n" +
+            "  - 插件安装器（.exe）：.NET 程序集，或 .NET 10 apphost + 同目录伴生 *Setup.dll；只读内嵌的 .xprplugin 或可转换的旧式 zip 载荷，不运行该 exe\r\n" +
             "  - 覆盖安装前请先退出 TYChat / 停止 Hub；运行中会拒绝覆盖\r\n" +
             "  - 客户端插件装到 <安装目录>\\ExPlugin\\<id>\\；\r\n" +
             "    服务端插件装到 <安装目录>\\ExPlugin\\hub\\ServerExPlugin\\<id>\\\r\n" +
@@ -2606,6 +2680,7 @@ namespace TYChatOfficialPlugins
                     continue;
                 }
                 if (k == "verify") { if (val.Length == 0) throw new ArgumentException("/verify= 需要一个 .xprplugin 文件：/verify=<文件>"); o.VerifyFile = val; continue; }
+                if (k == "probe") { if (val.Length == 0) throw new ArgumentException("/probe= 需要一个插件安装器 (.exe) 文件：/probe=<文件>"); o.ProbeFile = val; continue; }
                 if (k == "source") { if (val.Length == 0) throw new ArgumentException("/source= 需要一个目录或 URL：/source=<目录|URL>"); o.Source = val; continue; }
                 if (k == "check") { o.Check = true; continue; }
                 if (k == "update") { if (val.Length == 0) throw new ArgumentException("/update= 需要一个插件 id：/update=<插件id>"); o.UpdateId = val; continue; }
@@ -2676,6 +2751,13 @@ namespace TYChatOfficialPlugins
                     return;
                 }
 
+                // /probe：只读识别插件安装器（不导入、不提权、不改任何文件）
+                if (o.ProbeFile.Length > 0)
+                {
+                    RunProbe(o.ProbeFile);
+                    return;
+                }
+
                 quiet = o.Silent || o.ImportFile.Length > 0 || o.InstallId.Length > 0 ||
                         o.ZipxFile.Length > 0 || o.ExportFile.Length > 0 ||
                         o.VerifyFile.Length > 0 || o.Check || o.UpdateId.Length > 0 || o.RollbackId.Length > 0;
@@ -2724,6 +2806,29 @@ namespace TYChatOfficialPlugins
                 }
                 Environment.Exit(1);
             }
+        }
+
+        private static void RunProbe(string path)
+        {
+            var sb = new System.Text.StringBuilder();
+            List<string> errs;
+            List<EmbeddedPackage> pkgs;
+            try
+            {
+                pkgs = InstallerReader.Read(path, out errs);
+            }
+            catch (Exception ex)
+            {
+                WriteResult("probe 失败：" + ex.Message + "\r\n");
+                Environment.Exit(1);
+                return;
+            }
+            sb.Append("识别到 ").Append(pkgs.Count).Append(" 个插件：\r\n");
+            foreach (EmbeddedPackage p in pkgs)
+                sb.Append("  ").Append(p.Info.Id).Append(' ').Append(p.Info.Version).Append("（来源 ").Append(p.Source).Append("）\r\n");
+            foreach (string e in errs) sb.Append("  错误：").Append(e).Append("\r\n");
+            WriteResult(sb.ToString());
+            Environment.Exit(pkgs.Count > 0 && errs.Count == 0 ? 0 : 1);
         }
 
         private static void WriteResult(string text)
